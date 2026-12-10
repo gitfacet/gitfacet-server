@@ -1,0 +1,8 @@
+version: 1
+inherit: true
+push_mode: pr
+history_on_grant: full
+grants:
+  "@ops": write
+  "@hr": write
+  "alice": admin

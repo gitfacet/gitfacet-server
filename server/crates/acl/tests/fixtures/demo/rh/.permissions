@@ -1,0 +1,18 @@
+version: 2
+inherit: true
+grants:
+  "@all": read
+  "@rh": write
+  "@rh-directors": admin
+
+files:
+  # Restreint : seuls les directeurs RH voient la grille (le nom reste visible ici).
+  "grille-salaires.md":
+    inherit: false
+    grants:
+      "@rh-directors": admin
+  # Élargi : les managers peuvent proposer des changements, via PR uniquement.
+  "politique-rh.md":
+    push_mode: pr
+    grants:
+      "@managers": write

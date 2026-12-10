@@ -1,0 +1,11 @@
+[package]
+name = "acl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Modèle, parsing et compilation des .permissions git-acl en filtre Josh (pur, sans I/O)."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
+unicode-normalization = "0.1"

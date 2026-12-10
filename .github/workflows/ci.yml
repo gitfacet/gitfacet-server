@@ -1,0 +1,271 @@
+# Intégration continue de gitfacet-server : formatage, analyse et tests Rust (server/, cli/),
+# portes de sécurité, construction de l'image SANS publication.
+#
+# Ce workflow tourne sur le code de n'importe quelle pull request, y compris venue d'une copie
+# du dépôt (fork). Il ne doit donc RIEN détenir :
+#   - déclencheurs `pull_request` et `push` seulement — jamais le déclencheur privilégié des PR
+#     ni un enchaînement sur un autre workflow ;
+#   - `permissions: {}` au niveau du workflow, `contents: read` par job ;
+#   - aucun secret, aucun environnement protégé, aucune publication (push: false).
+# La publication vit dans publish.yml, qui ne se lance jamais sur une pull request.
+# Actions épinglées par empreinte de commit (40 caractères) ; outils en version exacte.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Versions exactes des outils de sécurité, empreintes vérifiées au téléchargement.
+  TRIVY_VERSION: 0.76.2
+  TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
+  ACTIONLINT_VERSION: 1.7.12
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+  ZIZMOR_VERSION: 1.33.1
+
+jobs:
+  manifest:
+    name: manifeste (l'arbre correspond à PUBLIC_MANIFEST.json)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # PUBLIC_MANIFEST.json doit décrire l'arbre réellement présent (tout sauf lui-même et
+      # .github/) : chemin, bit exécutable et contenu de chaque fichier.
+      - name: Manifeste — empreinte de l'arbre
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, stat, sys
+
+          lines = []
+          for base, dirs, files in os.walk("."):
+              rel_base = os.path.relpath(base, ".")
+              if rel_base == ".":
+                  dirs[:] = [d for d in dirs if d not in (".git", ".github")]
+              for name in files:
+                  rel = name if rel_base == "." else rel_base.replace(os.sep, "/") + "/" + name
+                  if rel == "PUBLIC_MANIFEST.json":
+                      continue
+                  path = os.path.join(base, name)
+                  st = os.lstat(path)
+                  if not stat.S_ISREG(st.st_mode):
+                      sys.exit(f"fichier non ordinaire dans l'arbre : {rel}")
+                  mode = "100755" if st.st_mode & 0o100 else "100644"
+                  with open(path, "rb") as f:
+                      digest = hashlib.sha256(f.read()).hexdigest()
+                  lines.append((rel.encode("utf-8"), f"{digest}  {mode}  {rel}\n".encode("utf-8")))
+          lines.sort(key=lambda t: t[0])
+          got = hashlib.sha256(b"".join(l for _, l in lines)).hexdigest()
+          with open("PUBLIC_MANIFEST.json", encoding="utf-8") as f:
+              want = json.load(f)["oss_tree_sha256"]
+          if got != want:
+              sys.exit(f"PUBLIC_MANIFEST.json annonce {want}, l'arbre vaut {got} : "
+                       "le code de ce dépôt se modifie par la PR de synchronisation")
+          print("oss_tree_sha256 =", got)
+          PY
+
+  server:
+    name: server (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      # Même version de Rust que l'image (versions.env, RUST_TAG).
+      - name: Version de Rust (versions.env)
+        id: versions
+        run: |
+          set -euo pipefail
+          rust_tag=$(sed -n 's/^RUST_TAG=//p' versions.env)
+          rust="${rust_tag%%-*}"
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::RUST_TAG inattendu dans versions.env"; exit 1; }
+          echo "rust=$rust" >>"$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server
+      - run: cargo fmt --check
+        working-directory: server
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: server
+      - run: cargo test --locked
+        working-directory: server
+
+  cli:
+    name: cli (fmt, clippy, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Version de Rust (versions.env)
+        id: versions
+        run: |
+          set -euo pipefail
+          rust_tag=$(sed -n 's/^RUST_TAG=//p' versions.env)
+          rust="${rust_tag%%-*}"
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::RUST_TAG inattendu dans versions.env"; exit 1; }
+          echo "rust=$rust" >>"$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+      - run: cargo fmt --check
+        working-directory: cli
+      - run: cargo clippy --all-targets --locked -- -D warnings
+        working-directory: cli
+      - run: cargo test --locked
+        working-directory: cli
+
+  security-rust:
+    name: sécurité Rust (cargo audit, cargo deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.1
+      - name: cargo audit (server, cli ; exceptions de deny.toml)
+        run: |
+          set -euo pipefail
+          ignores=()
+          while IFS= read -r id; do
+            ignores+=(--ignore "$id")
+          done < <(grep -o 'id = "RUSTSEC-[0-9]*-[0-9]*"' deny.toml | grep -o 'RUSTSEC-[0-9-]*')
+          for d in server cli; do
+            echo "::group::cargo audit $d"
+            (cd "$d" && cargo audit --deny warnings "${ignores[@]}")
+            echo "::endgroup::"
+          done
+      - name: cargo deny (server, cli)
+        run: |
+          set -euo pipefail
+          for d in server cli; do
+            cargo deny --manifest-path "$d/Cargo.toml" --config deny.toml check advisories bans licenses sources
+          done
+
+  security-config:
+    name: sécurité configuration (trivy, actionlint, zizmor, shellcheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Installer trivy, actionlint et zizmor (versions exactes, empreintes vérifiées)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          curl -fsSL -o /tmp/actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  /tmp/actionlint.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          tar -xzf /tmp/actionlint.tgz -C "$HOME/.local/bin" actionlint
+          pipx install "zizmor==${ZIZMOR_VERSION}"
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: Syntaxe et analyse de entrypoint.sh
+        run: |
+          sh -n entrypoint.sh
+          shellcheck -s sh entrypoint.sh
+      - name: Validation de docker-compose.yml
+        run: |
+          docker compose config -q
+          docker compose --profile compose config -q
+      - name: trivy config (Dockerfile et fichiers de déploiement)
+        run: trivy config --exit-code 1 --severity HIGH,CRITICAL .
+      - name: trivy fs (secrets dans les sources)
+        run: trivy fs --scanners secret --exit-code 1 .
+      - name: actionlint
+        run: actionlint
+      - name: zizmor (analyse statique des workflows)
+        run: zizmor --offline .github/workflows
+
+  docker-build-and-scan:
+    name: image (construction sans publication, démarrage, scans)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Construction de l'image (jamais publiée d'ici)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: Dockerfile
+          load: true
+          push: false
+          tags: gitfacet-server:ci
+      - name: Démarrage — refus sans dépôt, utilisateur 2001, /healthz
+        run: |
+          set -euo pipefail
+          img=gitfacet-server:ci
+          if out=$(docker run --rm -e IDENTITY_PROVIDER=dev "$img" 2>&1); then
+            echo "::error::l'image a démarré sans dépôt configuré"; exit 1
+          fi
+          printf '%s\n' "$out" | grep -Eq 'GITACL_REPO.*est obligatoire' || { echo "$out"; exit 1; }
+          user=$(docker inspect --format '{{.Config.User}}' "$img")
+          [ "$user" = "2001:2001" ] || { echo "::error::utilisateur de l'image : $user (2001:2001 attendu)"; exit 1; }
+          docker run -d --name smoke -p 127.0.0.1:19090:19090 \
+            -e IDENTITY_PROVIDER=dev -e GITACL_DEV_ALLOW_REMOTE=1 \
+            -e GITHUB_REPO=https://github.com/test/repo -e PORT=19090 \
+            -e JOSH_REMOTE=http://127.0.0.1:1 "$img" >/dev/null
+          code=000
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/healthz || true)
+            [ "$code" = 200 ] && break
+            sleep 1
+          done
+          uid=$(docker exec smoke id -u)
+          docker logs smoke >"$RUNNER_TEMP/smoke.log" 2>&1 || true
+          docker rm -f smoke >/dev/null
+          [ "$code" = 200 ] || { cat "$RUNNER_TEMP/smoke.log"; echo "::error::/healthz=$code"; exit 1; }
+          [ "$uid" = 2001 ] || { echo "::error::processus lancé en UID $uid (2001 attendu)"; exit 1; }
+      - name: Installer trivy (version exacte, empreinte vérifiée)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum --strict -c -
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+      - name: Image — failles hautes et critiques corrigeables
+        run: trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --ignorefile .trivyignore gitfacet-server:ci
+      - name: Image — secrets dans les couches
+        run: trivy image --scanners secret --exit-code 1 gitfacet-server:ci

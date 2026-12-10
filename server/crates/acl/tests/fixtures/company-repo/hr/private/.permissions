@@ -1,0 +1,6 @@
+version: 1
+inherit: false
+push_mode: pr
+history_on_grant: none
+grants:
+  "@hr-directors": admin

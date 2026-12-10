@@ -1,0 +1,6 @@
+# Exceptions de trivy pour l'image (failles hautes et critiques corrigeables).
+# Une ligne par identifiant, précédée d'un commentaire : date d'ajout, raison, date de revue
+# (90 jours au plus). Jamais d'exception pour une faille corrigeable : mettre l'image à niveau.
+#
+# Aucune exception : les paquets Alpine de l'image de base sont mis à niveau dans le Dockerfile,
+# les failles sans correctif sont écartées par --ignore-unfixed.

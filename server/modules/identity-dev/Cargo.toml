@@ -1,0 +1,17 @@
+[package]
+name = "gitacl-identity-dev"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Identité de développement : le nom d'utilisateur HTTP Basic, sans vérification (bancs seulement)."
+
+[lib]
+name = "gitacl_identity_dev"
+
+[dependencies]
+gitacl-core = { path = "../../crates/core", version = "0.1.0" }
+anyhow = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

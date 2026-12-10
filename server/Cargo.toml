@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/acl", "crates/core", "crates/gateway", "modules/identity-dev", "modules/identity-oidc", "modules/tenant-single", "modules/upstream-github", "modules/upstream-local-git", "modules/policy-josh"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"

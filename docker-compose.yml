@@ -1,0 +1,124 @@
+# Exemple de déploiement de gitfacet-server.
+#
+# Mode tout-en-un (défaut) : un seul conteneur, josh-proxy durci + passerelle.
+#   cp git-acl.example.env git-acl.local.env   # puis remplir (fichier ignoré par Git)
+#   docker compose up --build
+#
+# Mode composé (profil « compose ») : josh-proxy dans son propre conteneur, la même image ne
+# lance alors que la passerelle (GITACL_JOSH_URL défini). Utile pour partager un josh-proxy
+# entre plusieurs passerelles ou le placer devant un amont local au lieu de GitHub :
+#   docker compose --profile compose up --build git-acl-gateway
+# En mode composé, la passerelle n'entretient pas les paquets du josh séparé (GITACL_JOSH_DIR
+# absent, avertissement au démarrage) : josh-proxy tourne avec --gc, à surveiller sous forte charge.
+#
+# Image : construite localement depuis ce dépôt, ou tirée du registre public avec
+#   GITACL_IMAGE=ghcr.io/gitfacet/gitfacet-server:latest docker compose up
+#
+# Durcissement : chaque service tourne en lecture seule, sans capacité, sans gain de privilège,
+# en utilisateur 2001, avec un /tmp en mémoire et non exécutable. La taille de /tmp doit couvrir
+# le cache de josh plus GITACL_MAX_PUSH_BYTES × GITACL_MAX_CONCURRENT_PUSHES × 3 ; pour un gros
+# dépôt, monter un volume nommé sur /tmp/josh-data (cache de josh).
+name: git-acl
+
+x-image: &image
+  image: ${GITACL_IMAGE:-git-acl:local}
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+x-env-file: &env-file
+  env_file:
+    - path: ./git-acl.local.env
+      required: false
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  user: "2001:2001"
+  # Init minimal en PID 1 : récupère les processus orphelins de josh-proxy.
+  init: true
+  pids_limit: 512
+  mem_limit: 2g
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=2g,uid=2001,gid=2001,mode=0700
+  restart: unless-stopped
+
+services:
+  # --- Mode tout-en-un. ---
+  git-acl:
+    <<: [*image, *env-file, *hardening]
+    # Réglages (identité, dépôt, jeton) : dans git-acl.local.env. Une variable listée ici
+    # écraserait celle du fichier, d'où le strict minimum.
+    environment:
+      PORT: "8080"
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+  # --- Mode composé : josh-proxy séparé, durci par les mêmes réglages Git que l'image. ---
+  # Lancé directement (sans le superviseur s6 de l'image, qui exige root), sans port publié,
+  # joignable par la seule passerelle (réseau interne).
+  josh:
+    <<: *hardening
+    profiles: [compose]
+    image: joshproject/josh-proxy:r26.08.28@sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
+    entrypoint:
+      - /usr/bin/josh-proxy
+      - --local
+      - /tmp/josh-data
+      - --remote
+      - ${JOSH_REMOTE:-https://github.com}
+      - --port
+      - "8000"
+      - --gc
+    environment:
+      HOME: /tmp
+      RUST_LOG: info
+      GIT_CONFIG_COUNT: "6"
+      GIT_CONFIG_KEY_0: uploadpack.allowAnySHA1InWant
+      GIT_CONFIG_VALUE_0: "false"
+      GIT_CONFIG_KEY_1: uploadpack.allowReachableSHA1InWant
+      GIT_CONFIG_VALUE_1: "false"
+      GIT_CONFIG_KEY_2: uploadpack.allowTipSHA1InWant
+      GIT_CONFIG_VALUE_2: "false"
+      GIT_CONFIG_KEY_3: http.followRedirects
+      GIT_CONFIG_VALUE_3: "false"
+      GIT_CONFIG_KEY_4: protocol.file.allow
+      GIT_CONFIG_VALUE_4: never
+      GIT_CONFIG_KEY_5: protocol.ext.allow
+      GIT_CONFIG_VALUE_5: never
+    networks: [josh-internal, default]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8000/version"]
+      interval: 30s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+  git-acl-gateway:
+    <<: [*image, *env-file, *hardening]
+    profiles: [compose]
+    environment:
+      GITACL_JOSH_URL: http://josh:8000
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [josh-internal, default]
+    depends_on:
+      - josh
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+networks:
+  default: {}
+  josh-internal:
+    internal: true

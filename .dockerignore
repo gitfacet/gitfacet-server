@@ -1,0 +1,13 @@
+# Contexte de construction : le Dockerfile ne lit que server/ et entrypoint.sh.
+.git
+cli
+tests
+**/target
+*.local.env
+**/*.local.env
+# Secrets possibles : fichiers d'environnement, clés (dont les clés d'essai des tests), jetons.
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/hosts.json

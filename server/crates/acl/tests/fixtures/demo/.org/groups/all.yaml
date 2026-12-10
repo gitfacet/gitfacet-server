@@ -1,0 +1,9 @@
+version: 1
+owners:
+  - etienne
+members:
+  - alice
+  - bob
+  - carole
+  - claire
+  - julien

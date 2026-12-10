@@ -1,0 +1,6 @@
+version: 1
+owners:
+  - alice
+members:
+  - alice
+  - bob

@@ -1,0 +1,5 @@
+version: 2
+# Sous-dossier invisible : même son nom est caché aux membres de @rh.
+inherit: false
+grants:
+  "@rh-directors": admin

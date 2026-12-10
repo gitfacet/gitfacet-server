@@ -1,0 +1,5 @@
+version: 2
+# Espace personnel de bob.
+inherit: false
+grants:
+  "bob": admin

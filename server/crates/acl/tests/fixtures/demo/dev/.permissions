@@ -1,0 +1,9 @@
+version: 2
+grants:
+  "@dev": write
+  "alice": admin
+
+files:
+  # Les ADR engagent toute l'équipe : changements via PR.
+  "choix-tech.md":
+    push_mode: pr

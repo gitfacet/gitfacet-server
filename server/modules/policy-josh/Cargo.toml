@@ -1,0 +1,21 @@
+[package]
+name = "gitacl-policy-josh"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Source des règles par josh : tête par GraphQL, fichiers de droits par git fetch de la vue épinglée."
+
+[lib]
+name = "gitacl_policy_josh"
+
+[dependencies]
+gitacl-core = { path = "../../crates/core", version = "0.1.0" }
+acl = { path = "../../crates/acl", version = "0.1.0" }
+anyhow = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }

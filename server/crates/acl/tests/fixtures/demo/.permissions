@@ -1,0 +1,5 @@
+version: 2
+# Racine du brain : tout le monde lit, la skill Company Brain est partagée.
+grants:
+  "@all": read
+  "etienne": admin

@@ -1,0 +1,3 @@
+# Produits de compilation et réglages locaux (secrets).
+target/
+*.local.env

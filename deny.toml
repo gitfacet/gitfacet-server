@@ -1,0 +1,38 @@
+# Politique des dépendances Rust (server/ et cli/), vérifiée par cargo-deny en CI :
+#   cargo deny --manifest-path <server|cli>/Cargo.toml --config deny.toml check advisories bans licenses sources
+
+[graph]
+all-features = true
+
+[advisories]
+# Crate retirée de crates.io : refus.
+yanked = "deny"
+# Chaque exception : identifiant exact, raison, date de revue (90 jours au plus). Cette liste sert
+# aussi à cargo audit en CI (job security-rust).
+ignore = [
+  # unsafe-libyaml (via serde_yaml 0.9, non maintenu) — ajouté le 2026-12-09, revue le 2027-03-09.
+  # Entrées bornées à 64 Kio, ancres et alias refusés au push.
+  { id = "RUSTSEC-2024-0449", reason = "serde_yaml/unsafe-libyaml non maintenus ; entrées bornées, alias refusés ; revue 2027-03-09" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "MPL-2.0",
+  "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

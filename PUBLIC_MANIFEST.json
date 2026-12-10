@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "repository": "gitfacet/gitfacet-server",
+  "source_commit": "6db8869ae18917caae98a54ad2590eb399ae58d9",
+  "oss_tree_sha256": "dc1126624f08502371932bf6784871d97d8ccf4107c812966aeabd873491f3fd",
+  "versions": {
+    "JOSH_DIGEST": "sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b",
+    "JOSH_TAG": "r26.08.28",
+    "RUST_DIGEST": "sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756",
+    "RUST_TAG": "1.91.1-alpine3.22"
+  }
+}

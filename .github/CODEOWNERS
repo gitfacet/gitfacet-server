@@ -1,0 +1,13 @@
+# Relecture obligatoire d'un mainteneur. Avec la règle de branche « Require review from Code
+# Owners », aucune modification ne rejoint main sans l'accord d'un membre de cette équipe.
+*                        @gitfacet/maintainers
+
+# Chaîne de publication et fichiers qui décident de ce que contient l'image : même équipe,
+# nommés à part pour qu'un changement de règle plus haut ne les découvre jamais.
+/.github/                @gitfacet/maintainers
+/Dockerfile              @gitfacet/maintainers
+/entrypoint.sh           @gitfacet/maintainers
+/versions.env            @gitfacet/maintainers
+/deny.toml               @gitfacet/maintainers
+/.trivyignore            @gitfacet/maintainers
+/PUBLIC_MANIFEST.json    @gitfacet/maintainers

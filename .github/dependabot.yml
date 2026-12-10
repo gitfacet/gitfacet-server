@@ -1,0 +1,12 @@
+# Mises à jour automatiques des actions GitHub seulement : chaque semaine, une PR, relue par un
+# mainteneur ; les actions restent épinglées par empreinte de commit.
+#
+# Pas d'écosystème cargo ni docker ici : le code de ce dépôt (server/, cli/, Dockerfile) arrive
+# par la PR de synchronisation, et PUBLIC_MANIFEST.json en porte l'empreinte. Une mise à jour de
+# dépendance faite directement ici serait refusée par le job « manifeste » de ci.yml.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,0 +1,5 @@
+version: 2
+# Espace personnel de alice.
+inherit: false
+grants:
+  "alice": admin

@@ -1,0 +1,5 @@
+version: 1
+push_mode: pr
+admins:
+  - antoine
+  - etienne

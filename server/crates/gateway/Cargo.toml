@@ -1,0 +1,48 @@
+[package]
+name = "git-acl-gateway"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Passerelle HTTP devant josh-proxy : bibliothèque générique (gitacl_gateway) et binaire d'assemblage de l'image OSS."
+
+[lib]
+name = "gitacl_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "git-acl-gateway"
+path = "src/main.rs"
+required-features = ["tenant-single", "policy-josh"]
+
+[features]
+default = ["tenant-single", "policy-josh", "identity-dev", "identity-oidc",
+           "upstream-github", "upstream-local-git"]
+tenant-single      = ["dep:gitacl-tenant-single"]
+policy-josh        = ["dep:gitacl-policy-josh"]
+identity-dev       = ["dep:gitacl-identity-dev"]
+identity-oidc      = ["dep:gitacl-identity-oidc"]
+upstream-github    = ["dep:gitacl-upstream-github"]
+upstream-local-git = ["dep:gitacl-upstream-local-git"]
+
+[dependencies]
+acl = { path = "../acl", version = "0.1.0" }
+gitacl-core = { path = "../core", version = "0.1.0" }
+gitacl-tenant-single = { path = "../../modules/tenant-single", version = "0.1.0", optional = true }
+gitacl-policy-josh = { path = "../../modules/policy-josh", version = "0.1.0", optional = true }
+gitacl-identity-dev = { path = "../../modules/identity-dev", version = "0.1.0", optional = true }
+gitacl-identity-oidc = { path = "../../modules/identity-oidc", version = "0.1.0", optional = true }
+gitacl-upstream-github = { path = "../../modules/upstream-github", version = "0.1.0", optional = true }
+gitacl-upstream-local-git = { path = "../../modules/upstream-local-git", version = "0.1.0", optional = true }
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+flate2 = "1"
+futures-core = "0.3"
+http-body-util = "0.1"
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sync", "net", "signal", "time", "fs", "io-util"] }
+tower = { version = "0.5", features = ["limit", "load-shed"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
