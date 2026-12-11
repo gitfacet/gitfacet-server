@@ -14,7 +14,7 @@ use gitacl_core::{
     AclStore, IdentityProvider, MaintenanceConfig, PackMaintenance, ProtectedResourceMetadata,
     TenantContext, UpstreamAccess, UpstreamBackend, Verdict,
 };
-use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh};
+use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh, Telemetry};
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_single::SingleTenantResolver;
 
@@ -202,6 +202,7 @@ async fn main() -> Result<()> {
         policy,
         josh,
         http,
+        telemetry: Telemetry::from_env(),
     })
     .await
 }

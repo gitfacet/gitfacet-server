@@ -9,6 +9,7 @@ pub mod acl_store;
 pub mod fsutil;
 pub mod gitcmd;
 pub mod maintenance;
+pub mod observe;
 pub mod secret;
 pub mod traits;
 pub mod types;

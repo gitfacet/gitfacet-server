@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use gitacl_core::observe::{self, KeyCache, Probe};
 use gitacl_core::{
     is_external_subject, is_person_id, loggable, AuthenticatedIdentity, IdentityProvider,
     ProtectedResourceMetadata, Verdict,
@@ -565,9 +566,10 @@ impl Oidc {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn key_for(&self, kid: &str) -> Result<Option<DecodingKey>, String> {
+    /// Key for `kid`, and how the key cache answered (telemetry only).
+    async fn key_for(&self, kid: &str) -> (Result<Option<DecodingKey>, String>, KeyCache) {
         if let Some(k) = self.keys.read().await.by_kid.get(kid) {
-            return Ok(Some(k.clone()));
+            return (Ok(Some(k.clone())), KeyCache::Hit);
         }
         // Unknown `kid`: possible rotation at the issuer; refresh (one at a time, and at most
         // once per JWKS_COOLDOWN).
@@ -575,28 +577,43 @@ impl Oidc {
         {
             let k = self.keys.read().await;
             if let Some(key) = k.by_kid.get(kid) {
-                return Ok(Some(key.clone()));
+                // Refreshed by a concurrent request while this one waited.
+                return (Ok(Some(key.clone())), KeyCache::Hit);
             }
             if k.jwks_uri.is_some() && k.last_refresh.is_some_and(|t| t.elapsed() < JWKS_COOLDOWN) {
                 // Recent refresh. If it succeeded, the key does not exist at the issuer: refusal
                 // (401, SEC-22). If it failed, we cannot decide: "unavailable" (503), otherwise
                 // git would erase a potentially valid token.
                 if k.last_ok {
-                    return Ok(None);
+                    return (Ok(None), KeyCache::Miss);
                 }
-                return Err(format!(
-                    "unknown key {}, issuer unreachable less than {JWKS_COOLDOWN:?} ago",
-                    loggable(kid, 200)
-                ));
+                return (
+                    Err(format!(
+                        "unknown key {}, issuer unreachable less than {JWKS_COOLDOWN:?} ago",
+                        loggable(kid, 200)
+                    )),
+                    KeyCache::Miss,
+                );
             }
         }
-        match self.refresh_keys().await {
+        let r = match self.refresh_keys().await {
             Ok(()) => Ok(self.keys.read().await.by_kid.get(kid).cloned()),
             Err(Fetch::Network(e)) | Err(Fetch::Config(e)) => Err(format!("{e:#}")),
-        }
+        };
+        (r, KeyCache::Refresh)
     }
 
+    /// Verifies `token`; the duration and key cache outcome go to the request's telemetry
+    /// observer, if any (closed values only, see `gitacl_core::observe`).
     pub async fn verify(&self, token: &str) -> Verdict {
+        let started = std::time::Instant::now();
+        let mut cache = KeyCache::Skipped;
+        let verdict = self.verify_with_cache(token, &mut cache).await;
+        observe::record(Probe::IdentityVerify(cache), started);
+        verdict
+    }
+
+    async fn verify_with_cache(&self, token: &str, cache: &mut KeyCache) -> Verdict {
         let header = match jsonwebtoken::decode_header(token) {
             Ok(h) => h,
             Err(e) => return Verdict::Refused(format!("format: {e}")),
@@ -607,7 +624,9 @@ impl Oidc {
         let Some(kid) = header.kid else {
             return Verdict::Refused("missing kid".into());
         };
-        let key = match self.key_for(&kid).await {
+        let (key, used) = self.key_for(&kid).await;
+        *cache = used;
+        let key = match key {
             Ok(Some(k)) => k,
             Ok(None) => return Verdict::Refused(format!("unknown key: {}", loggable(&kid, 200))),
             Err(e) => return Verdict::Unavailable(e),
