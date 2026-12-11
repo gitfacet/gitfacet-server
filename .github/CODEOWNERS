@@ -1,9 +1,9 @@
-# Relecture obligatoire d'un mainteneur. Avec la règle de branche « Require review from Code
-# Owners », aucune modification ne rejoint main sans l'accord d'un membre de cette équipe.
+# Mandatory maintainer review. With the "Require review from Code Owners" branch rule,
+# no change lands on main without approval from a member of this team.
 *                        @gitfacet/maintainers
 
-# Chaîne de publication et fichiers qui décident de ce que contient l'image : même équipe,
-# nommés à part pour qu'un changement de règle plus haut ne les découvre jamais.
+# Release pipeline and files controlling what goes into the image: same team, listed
+# explicitly so an earlier rule change can never leave them uncovered.
 /.github/                @gitfacet/maintainers
 /Dockerfile              @gitfacet/maintainers
 /entrypoint.sh           @gitfacet/maintainers

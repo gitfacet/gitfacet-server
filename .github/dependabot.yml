@@ -1,9 +1,9 @@
-# Mises à jour automatiques des actions GitHub seulement : chaque semaine, une PR, relue par un
-# mainteneur ; les actions restent épinglées par empreinte de commit.
+# Automatic updates for GitHub Actions only: weekly PR, reviewed by a maintainer;
+# actions remain pinned by commit SHA.
 #
-# Pas d'écosystème cargo ni docker ici : le code de ce dépôt (server/, cli/, Dockerfile) arrive
-# par la PR de synchronisation, et PUBLIC_MANIFEST.json en porte l'empreinte. Une mise à jour de
-# dépendance faite directement ici serait refusée par le job « manifeste » de ci.yml.
+# No cargo or docker ecosystems here: code in this repo (server/, cli/, Dockerfile) arrives
+# via the sync PR, and PUBLIC_MANIFEST.json records its hash. A dependency update made
+# directly here would fail the "manifest" job in ci.yml.
 version: 2
 updates:
   - package-ecosystem: github-actions
