@@ -46,3 +46,14 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "sy
 tower = { version = "0.5", features = ["limit", "load-shed"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "gzip-http", "trace", "metrics"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+async-trait = "0.1"
+http-body = "1"
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "testing"] }
+prost = { version = "0.14", default-features = false, features = ["std"] }

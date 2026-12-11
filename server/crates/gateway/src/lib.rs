@@ -10,6 +10,7 @@ pub mod pktline;
 pub mod proxy;
 pub mod push;
 pub mod static_josh;
+pub mod telemetry;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub use config::{GatewayConfig, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PUSH_BYTES};
 pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use static_josh::StaticJosh;
+pub use telemetry::Telemetry;
 
 /// Assembled modules and shared configuration.
 pub struct Gateway<T, I, P, J> {
@@ -30,6 +32,8 @@ pub struct Gateway<T, I, P, J> {
     pub policy: AclStore<P>,
     pub josh: J,
     pub http: reqwest::Client,
+    /// Optional OpenTelemetry export ([`Telemetry::from_env`]); disabled by default.
+    pub telemetry: Telemetry,
 }
 
 /// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
@@ -42,7 +46,8 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
 }
 
 /// Gateway router: `/healthz` exempt from limits (liveness probe), everything else under
-/// the in-flight request limit (SEC-05).
+/// the in-flight request limit (SEC-05). When telemetry is enabled, its middleware wraps the
+/// limit, so that waiting for a slot is measured; it changes nothing a client sees.
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -55,11 +60,20 @@ where
         .fallback(
             |axum::extract::State(app): axum::extract::State<Arc<App<T, I, P, J>>>,
              req: axum::http::Request<axum::body::Body>| async move {
+                telemetry::admitted();
                 app.handle(req).await
             },
         )
         .layer(tower::limit::GlobalConcurrencyLimitLayer::new(max))
-        .with_state(app);
+        .with_state(app.clone());
+    let limited = if app.gw.telemetry.is_enabled() {
+        limited.layer(axum::middleware::from_fn_with_state(
+            app.gw.telemetry.clone(),
+            telemetry::middleware,
+        ))
+    } else {
+        limited
+    };
     axum::Router::new()
         .route(
             "/healthz",
@@ -109,6 +123,7 @@ where
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    app.gw.telemetry.shutdown().await;
     app.gw.josh.shutdown().await;
     Ok(())
 }

@@ -87,6 +87,18 @@ With Clerk (OIDC): see "Identity" below; the token is obtained on the `/git-toke
 
 `GITACL_ACL_TTL_SECS` no longer exists: rules do not age out; they are read at the served commit. If still set, the gateway ignores it and logs a warning.
 
+### Telemetry (optional)
+
+Export of performance telemetry with OpenTelemetry (OTLP over HTTP) is disabled unless
+`OTEL_EXPORTER_OTLP_ENDPOINT` is set; `OTEL_EXPORTER_OTLP_HEADERS` carries a hosted service's
+API key (secret), `OTEL_TRACES_SAMPLER_ARG` the fraction of requests traced and
+`OTEL_EXPORTER_OTLP_COMPRESSION` `gzip` or `none`. An invalid value disables telemetry with one
+startup log line and never stops the gateway. Exported data is
+limited to durations, byte counts, fixed-value labels, status classes, and the workspace id and
+`owner/name` of the resolved repository: never file content, paths, refs, commit messages,
+request URLs, credentials or user names. The full list, the overhead and a comparison of hosted
+services are in [`docs/observability.md`](../docs/observability.md).
+
 ## Behavior
 
 - **`oidc` identity:** the password in `Authorization: Basic` is an OpenID Connect ID token (RS256 JWT). The gateway reads `{OIDC_ISSUER}/.well-known/openid-configuration` (the advertised issuer must match, otherwise startup aborts), caches keys from `jwks_uri`, and reloads them when an unknown `kid` arrives (at most once every 30 s). An identity has two fields: the name used in permission files (`OIDC_USER_CLAIM`) and a stable identifier, the `sub` claim (non-empty, at most 255 bytes, no control characters). Checks: RS256 only, signature, single expected `aud`, `iss`, `exp` (± 60 s), `iat` not in the future, `nbf` (not yet valid), lifetime ≤ `OIDC_MAX_LIFETIME_SECS` (`3600` s / 1 h by default), `email` present and `email_verified`, `hd` = `ORG_DOMAIN` when `ORG_DOMAIN` is configured, email ending in `@ORG_DOMAIN` when configured, identifier `^[a-z0-9][a-z0-9._-]*$` without `agent-` prefix, `org_id` if `OIDC_ORG_ID` is set. Rejected token: `401`; unreachable issuer: `503` without `WWW-Authenticate`, so `git` does not erase the saved token.

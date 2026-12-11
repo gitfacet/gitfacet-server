@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use acl::{Acl, Move, PeriodError, RightsHistory, RightsState, View};
 use anyhow::Result;
 
+use crate::observe::{self, CacheUse, Probe};
 use crate::traits::PolicyStore;
 use crate::types::{RepoKey, RepoSession};
 
@@ -323,11 +324,26 @@ impl<P: PolicyStore> AclStore<P> {
 
     /// Rules at commit `head`.
     pub async fn rules_at(&self, s: &RepoSession, head: &str) -> Rules {
+        let started = std::time::Instant::now();
         let repo = s.cache_key();
         let hkey = (repo.clone(), head.to_string());
         if let Some(r) = self.by_head.lock().unwrap().get(&hkey) {
+            observe::record(Probe::Rules(CacheUse::Hit), started);
             return r;
         }
+        let rules = self.load_rules(s, head, repo, hkey).await;
+        observe::record(Probe::Rules(CacheUse::Miss), started);
+        rules
+    }
+
+    /// Cache miss of [`Self::rules_at`]: load under the per-repository lock.
+    async fn load_rules(
+        &self,
+        s: &RepoSession,
+        head: &str,
+        repo: RepoKey,
+        hkey: (RepoKey, String),
+    ) -> Rules {
         let _guard = self.lock_loading(&repo).await?;
         if let Some(r) = self.by_head.lock().unwrap().get(&hkey) {
             return r;
@@ -380,11 +396,14 @@ impl<P: PolicyStore> AclStore<P> {
         head: &str,
         user: &str,
     ) -> Result<Option<View>, ViewError> {
+        let started = std::time::Instant::now();
         let key = (s.cache_key(), head.to_string(), user.to_string());
         if let Some(v) = self.views.lock().unwrap().get(&key) {
+            observe::record(Probe::View(CacheUse::Hit), started);
             return v;
         }
         let r = self.compute_view(s, head, user).await;
+        observe::record(Probe::View(CacheUse::Miss), started);
         let keep = !matches!(
             r,
             Err(ViewError::Rules(
