@@ -1,11 +1,11 @@
-//! Dossiers privés et noms de branche.
+//! Private directories and branch names.
 
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 
-/// Crée `dir` en 0700 s'il manque, puis vérifie qu'il est un vrai dossier (pas un lien
-/// symbolique) à l'utilisateur courant ; ses droits sont ramenés à 0700 (SEC-20).
+/// Creates `dir` with mode 0700 if missing, then verifies it is a real directory (not a symlink)
+/// owned by the current user; permissions are tightened to 0700 (SEC-20).
 pub fn private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     if std::fs::symlink_metadata(dir).is_err() {
@@ -13,30 +13,30 @@ pub fn private_dir(dir: &Path) -> Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .with_context(|| format!("création de {}", dir.display()))?;
+            .with_context(|| format!("creating {}", dir.display()))?;
     }
     let meta = std::fs::symlink_metadata(dir).with_context(|| format!("{}", dir.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("{} est un lien symbolique : refusé", dir.display());
+        bail!("{} is a symlink: refused", dir.display());
     }
     if !meta.is_dir() {
-        bail!("{} n'est pas un dossier", dir.display());
+        bail!("{} is not a directory", dir.display());
     }
-    // SAFETY : geteuid n'a ni argument ni effet de bord.
+    // SAFETY: geteuid takes no arguments and has no side effects.
     let me = unsafe { libc_geteuid() };
     if meta.uid() != me {
         bail!(
-            "{} appartient à l'utilisateur {}, pas à l'utilisateur courant {me}",
+            "{} is owned by user {}, not current user {me}",
             dir.display(),
             meta.uid()
         );
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o700 {
-        // Dossier à nous mais trop ouvert (ex. créé par `mkdir` avec umask 022) : resserré.
+        // Owned by us but too permissive (e.g. created by `mkdir` with umask 022): tighten it.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("passage en 0700 de {}", dir.display()))?;
-        tracing::warn!("{} : droits {mode:o} resserrés en 0700", dir.display());
+            .with_context(|| format!("setting 0700 on {}", dir.display()))?;
+        tracing::warn!("{}: permissions {mode:o} tightened to 0700", dir.display());
     }
     Ok(())
 }
@@ -46,7 +46,7 @@ extern "C" {
     fn libc_geteuid() -> u32;
 }
 
-/// Nom de branche sans caractère qui puisse sortir d'une adresse ou d'une requête GraphQL.
+/// Branch name with no character that could break out of a URL or GraphQL query.
 pub fn valid_branch(b: &str) -> bool {
     !b.is_empty()
         && !b.starts_with(['-', '/', '_'])
@@ -85,8 +85,8 @@ mod tests {
         private_dir(&d).unwrap();
         let mode = std::fs::metadata(&d).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-        std::os::unix::fs::symlink(&d, root.join("lien")).unwrap();
-        assert!(private_dir(&root.join("lien")).is_err());
+        std::os::unix::fs::symlink(&d, root.join("link")).unwrap();
+        assert!(private_dir(&root.join("link")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

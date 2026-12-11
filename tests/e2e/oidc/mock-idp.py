@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Faux fournisseur OIDC local pour les bancs E2E (stdlib Python + openssl).
+"""Local mock OIDC provider for E2E suites (Python stdlib + openssl).
 
-- run-oidc-e2e.sh : renouvellement `valid-refresh-token` → `valid-refresh-token-2` (inchangé).
-- run-cd-live-github.sh : connexion réelle de `gfct auth login` par code d'autorisation + PKCE
-  (`GET /authorize` approuve immédiatement l'identité `login_hint`, sinon `MOCK_IDP_USER`,
-  sinon `alice`), échange `authorization_code` et renouvellement `rt-<identité>`.
+- run-oidc-e2e.sh: refresh `valid-refresh-token` -> `valid-refresh-token-2` (unchanged).
+- run-cd-live-github.sh: real `gfct auth login` via authorization code + PKCE
+  (`GET /authorize` immediately approves `login_hint`, else `MOCK_IDP_USER`,
+  else `alice`), `authorization_code` exchange, and `rt-<identity>` refresh.
 """
 
 import base64
@@ -75,7 +75,7 @@ def sign_jwt(signing_pem: pathlib.Path, claims: dict, kid: str = "k1") -> str:
     return f"{header}.{payload}.{b64url(sig)}"
 
 
-# Identités connues : nom → (sub, email), convention de run-oidc-e2e.sh.
+# Known identities: name -> (sub, email), matching run-oidc-e2e.sh conventions.
 IDENTITIES = {
     name: {"sub": f"user_{name}", "email": f"{name}@externe.example"}
     for name in ("alice", "bob", "etienne")
@@ -201,7 +201,7 @@ def init_pki(work: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, pathlib.Pa
 def serve(work: pathlib.Path, ready_file: pathlib.Path):
     ca_crt, tls_key, tls_crt, signing_pem, jwk = init_pki(work)
     state = {"issuer": "", "token_endpoint": ""}
-    # Codes d'autorisation à usage unique : code → paramètres mémorisés.
+    # Single-use authorization codes: code -> stored parameters.
     codes: dict = {}
     codes_lock = threading.Lock()
 
@@ -247,17 +247,17 @@ def serve(work: pathlib.Path, ready_file: pathlib.Path):
             required = ("response_type", "client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method")
             missing = [k for k in required if not q.get(k)]
             if missing:
-                self._json(400, {"error": "invalid_request", "error_description": f"manquant : {','.join(missing)}"})
+                self._json(400, {"error": "invalid_request", "error_description": f"missing: {','.join(missing)}"})
                 return
             if q["response_type"] != "code" or q["code_challenge_method"] != "S256":
-                self._json(400, {"error": "invalid_request", "error_description": "code + S256 exigés"})
+                self._json(400, {"error": "invalid_request", "error_description": "code + S256 required"})
                 return
             if not q["redirect_uri"].startswith("http://127.0.0.1:"):
-                self._json(400, {"error": "invalid_request", "error_description": "redirect_uri hors boucle locale"})
+                self._json(400, {"error": "invalid_request", "error_description": "redirect_uri outside loopback"})
                 return
             name = q.get("login_hint") or os.environ.get("MOCK_IDP_USER") or "alice"
             if name not in IDENTITIES:
-                self._json(400, {"error": "invalid_request", "error_description": "identité inconnue"})
+                self._json(400, {"error": "invalid_request", "error_description": "unknown identity"})
                 return
             code = secrets.token_urlsafe(24)
             with codes_lock:
@@ -360,7 +360,7 @@ def serve(work: pathlib.Path, ready_file: pathlib.Path):
         def _authorization_code(self, form: dict):
             code = form.get("code", "")
             with codes_lock:
-                entry = codes.pop(code, None)  # usage unique, même en cas d'échec
+                entry = codes.pop(code, None)  # single-use, even on failure
             if (
                 entry is None
                 or entry["expires"] < time.time()

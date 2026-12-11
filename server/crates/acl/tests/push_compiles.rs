@@ -1,7 +1,7 @@
-//! Propriété (SEC-14, remediation-plan B2.10) : tout push de fichiers de droits accepté par
-//! `check_push` laisse des règles qui se compilent pour chaque identité. Jeu d'essai : les
-//! règles de tests/fixtures/company-repo, des noms de dossiers variés (dont exotiques) et plusieurs
-//! auteurs.
+//! Property (SEC-14, remediation-plan B2.10): any push of permission files accepted by
+//! `check_push` leaves rules that compile for every identity. Test set: rules from
+//! tests/fixtures/company-repo, varied folder names (including exotic ones), and multiple
+//! authors.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -49,11 +49,11 @@ fn accepted_rights_pushes_always_compile() {
     for m in base.groups.values() {
         users.extend(m.iter().cloned());
     }
-    users.extend(["inconnu".to_string()]);
+    users.extend(["unknown".to_string()]);
     users.sort();
     users.dedup();
 
-    // Dossiers existants (chaque .permissions) et noms candidats, ordinaires ou exotiques.
+    // Existing folders (every .permissions) and candidate names, ordinary or exotic.
     let dirs: Vec<String> = rights
         .keys()
         .filter(|p| p.ends_with(".permissions"))
@@ -64,10 +64,10 @@ fn accepted_rights_pushes_always_compile() {
         })
         .collect();
     let names = [
-        "nouveau",
+        "newdir",
         "sprint-1",
-        "à voir",
-        "nom avec espace",
+        "\u{00e0} review",
+        "name with space",
         "a]:[::rh",
         "x,::y",
         "ok.v2",
@@ -114,16 +114,16 @@ fn accepted_rights_pushes_always_compile() {
                     let mut after = rights.clone();
                     after.insert(path.clone(), body.to_string());
                     let acl = Acl::from_files(after.iter().map(|(p, t)| (p.as_str(), t.as_str())))
-                        .unwrap_or_else(|e| panic!("{path} accepté mais règles invalides : {e}"));
+                        .unwrap_or_else(|e| panic!("{path} accepted but rules invalid: {e}"));
                     for u in &users {
                         assert!(
                             acl.compile(u).is_ok(),
-                            "{path} poussé par {user} accepté, filtre de {u} non compilable"
+                            "{path} pushed by {user} accepted, filter for {u} not compilable"
                         );
                     }
                 }
             }
         }
     }
-    assert!(accepted > 0, "aucun push accepté : jeu d'essai sans valeur");
+    assert!(accepted > 0, "no push accepted: test set has no coverage");
 }

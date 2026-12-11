@@ -1,13 +1,11 @@
-//! Jetons enregistrés, un par passerelle, dans `hosts.json` (droits 0600, dossier 0700).
+//! Stored tokens, one per gateway origin, in `hosts.json` (mode 0600, directory 0700).
 //!
-//! Emplacement : `$GF_CONFIG_DIR`, sinon `$XDG_CONFIG_HOME/gitfacet`, sinon
-//! `~/.config/gitfacet`.
+//! Location: `$GF_CONFIG_DIR`, else `$XDG_CONFIG_HOME/gitfacet`, else `~/.config/gitfacet`.
 //!
-//! Les écritures sont atomiques (fichier temporaire au nom aléatoire, créé en exclusivité,
-//! jamais à travers un lien symbolique, synchronisé puis renommé). Toute séquence
-//! lecture → modification → écriture se fait sous le verrou exclusif `hosts.json.lock`
-//! (voir [`Store::lock`]), pour que deux `gfct` lancés en même temps par git ne perdent pas
-//! un jeton renouvelé.
+//! Writes are atomic (randomly named temp file created with `create_new`, never through a
+//! symlink, synced then renamed). Every read -> modify -> write sequence runs under the
+//! exclusive `hosts.json.lock` lock (see [`Store::lock`]) so concurrent `gfct` processes
+//! invoked by git never lose a refreshed token.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,7 +30,7 @@ pub struct Host {
     pub email: Option<String>,
 }
 
-/// Passerelles connues, indexées par leur origine (`https://hôte[:port]`).
+/// Known gateways indexed by their origin (`https://host[:port]`).
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -46,7 +44,7 @@ pub fn config_dir() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(d).join("gitfacet"));
     }
-    let home = std::env::var_os("HOME").context("HOME n'est pas défini")?;
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".config").join("gitfacet"))
 }
 
@@ -54,7 +52,7 @@ fn path() -> Result<PathBuf> {
     Ok(config_dir()?.join("hosts.json"))
 }
 
-/// Crée le dossier de configuration en 0700, ou le ramène à 0700 s'il est plus ouvert.
+/// Creates the config directory with mode 0700, or tightens it to 0700 if more permissive.
 fn ensure_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -64,28 +62,28 @@ fn ensure_dir(dir: &Path) -> Result<()> {
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
-                .with_context(|| format!("création de {}", dir.display()))?;
+                .with_context(|| format!("creating {}", dir.display()))?;
         }
         let meta = fs::symlink_metadata(dir).with_context(|| format!("{}", dir.display()))?;
         if meta.file_type().is_symlink() {
-            // Un lien vers un dossier à soi est toléré, ce sont ses droits qui comptent.
+            // A symlink to an owned directory is allowed; its permissions are checked.
             let target = fs::metadata(dir).with_context(|| format!("{}", dir.display()))?;
             if !target.is_dir() {
-                bail!("{} n'est pas un dossier", dir.display());
+                bail!("{} is not a directory", dir.display());
             }
         }
         let mode = fs::metadata(dir)?.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("droits de {}", dir.display()))?;
+                .with_context(|| format!("setting permissions on {}", dir.display()))?;
         }
     }
     #[cfg(not(unix))]
-    fs::create_dir_all(dir).with_context(|| format!("création de {}", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(())
 }
 
-/// Si `hosts.json` est lisible par le groupe ou les autres : le remettre en 0600 et avertir.
+/// If `hosts.json` is group- or world-accessible, tighten to 0600 and warn.
 #[cfg(unix)]
 fn tighten_file(p: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -95,14 +93,14 @@ fn tighten_file(p: &Path) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("{}", p.display())),
     };
     if meta.file_type().is_symlink() {
-        bail!("{} est un lien symbolique : refusé", p.display());
+        bail!("{} is a symlink: refused", p.display());
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         fs::set_permissions(p, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("droits de {}", p.display()))?;
+            .with_context(|| format!("setting permissions on {}", p.display()))?;
         eprintln!(
-            "gfct : {} était accessible à d'autres comptes (droits {mode:o}) ; ramené à 600",
+            "gfct: {} was accessible to other accounts (mode {mode:o}); tightened to 600",
             p.display()
         );
     }
@@ -111,20 +109,20 @@ fn tighten_file(p: &Path) -> Result<()> {
 
 fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
-    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("aléa indisponible : {e}"))?;
+    getrandom::getrandom(&mut buf).map_err(|e| anyhow!("randomness unavailable: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Verrou exclusif sur `hosts.json.lock`, relâché à la destruction.
+/// Exclusive lock on `hosts.json.lock`, released on drop.
 pub struct StoreLock {
     _file: fs::File,
 }
 
 impl Store {
-    /// Prend le verrou exclusif (bloquant) du dossier de configuration.
+    /// Acquires the exclusive (blocking) lock for the config directory.
     pub fn lock() -> Result<StoreLock> {
         let p = path()?;
-        let dir = p.parent().context("dossier de configuration introuvable")?;
+        let dir = p.parent().context("config directory not found")?;
         ensure_dir(dir)?;
         let lock_path = dir.join("hosts.json.lock");
         let mut opts = fs::OpenOptions::new();
@@ -136,19 +134,19 @@ impl Store {
         }
         let file = opts
             .open(&lock_path)
-            .with_context(|| format!("verrou {}", lock_path.display()))?;
+            .with_context(|| format!("lock {}", lock_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
             loop {
-                // SAFETY : descripteur valide, détenu par `file` pendant tout l'appel.
+                // SAFETY: valid file descriptor owned by `file` for the duration of the call.
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
                 if rc == 0 {
                     break;
                 }
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
-                    return Err(err).with_context(|| format!("verrou {}", lock_path.display()));
+                    return Err(err).with_context(|| format!("lock {}", lock_path.display()));
                 }
             }
         }
@@ -160,17 +158,18 @@ impl Store {
         #[cfg(unix)]
         tighten_file(&p)?;
         match fs::read(&p) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("lecture de {}", p.display())),
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).with_context(|| format!("reading {}", p.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
-            Err(e) => Err(e).with_context(|| format!("lecture de {}", p.display())),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
         }
     }
 
-    /// Écriture atomique, lisible par son seul propriétaire. L'appelant tient [`Store::lock`].
+    /// Atomic owner-only write. Caller holds [`Store::lock`].
     pub fn save(&self) -> Result<()> {
         let p = path()?;
-        let dir = p.parent().context("dossier de configuration introuvable")?;
+        let dir = p.parent().context("config directory not found")?;
         ensure_dir(dir)?;
         let tmp = dir.join(format!(".hosts.json.{}.tmp", random_hex(16)?));
         let mut opts = fs::OpenOptions::new();
@@ -182,7 +181,7 @@ impl Store {
         }
         let mut f = opts
             .open(&tmp)
-            .with_context(|| format!("écriture de {}", tmp.display()))?;
+            .with_context(|| format!("writing {}", tmp.display()))?;
         let written = (|| -> Result<()> {
             f.write_all(&serde_json::to_vec_pretty(self)?)?;
             f.sync_all()?;
@@ -191,17 +190,17 @@ impl Store {
         drop(f);
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
-            return Err(e.context(format!("écriture de {}", tmp.display())));
+            return Err(e.context(format!("writing {}", tmp.display())));
         }
         if let Ok(m) = fs::symlink_metadata(&p) {
             if m.file_type().is_symlink() {
                 let _ = fs::remove_file(&tmp);
-                bail!("{} est un lien symbolique : refusé", p.display());
+                bail!("{} is a symlink: refused", p.display());
             }
         }
         if let Err(e) = fs::rename(&tmp, &p) {
             let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("écriture de {}", p.display()));
+            return Err(e).with_context(|| format!("writing {}", p.display()));
         }
         Ok(())
     }
@@ -211,29 +210,28 @@ pub fn is_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") || host.ends_with(".localhost")
 }
 
-/// Origine d'une adresse : `schéma://hôte[:port]`, port seulement s'il n'est pas celui par
-/// défaut (c'est la forme que git donne à l'assistant d'identifiants). https obligatoire,
-/// sauf http sur la boucle locale (instance de développement).
+/// Origin of a URL: `scheme://host[:port]`, omitting default ports (matching the form git
+/// sends to credential helpers). HTTPS is required, except plain HTTP on loopback.
 pub fn origin(raw: &str) -> Result<String> {
     let raw = raw.trim();
-    // Hôte seul (`git.acme.test`) : https implicite, comme `gh auth login --hostname`.
+    // Bare hostname (`git.acme.test`): implicit HTTPS, like `gh auth login --hostname`.
     let full = if raw.contains("://") {
         raw.to_string()
     } else {
         format!("https://{raw}")
     };
-    let u = Url::parse(&full).with_context(|| format!("adresse invalide : {raw}"))?;
+    let u = Url::parse(&full).with_context(|| format!("invalid URL: {raw}"))?;
     let host = u
         .host_str()
-        .with_context(|| format!("adresse sans hôte : {raw}"))?;
+        .with_context(|| format!("URL missing host: {raw}"))?;
     match u.scheme() {
         "https" => {}
         "http" if is_loopback(host) => {}
-        "http" => bail!("adresse en http refusée (https obligatoire hors de localhost) : {raw}"),
-        s => bail!("schéma {s} non pris en charge : {raw}"),
+        "http" => bail!("plain http URL refused (https required off localhost): {raw}"),
+        s => bail!("unsupported scheme {s}: {raw}"),
     }
     if !u.username().is_empty() || u.password().is_some() {
-        bail!("l'adresse ne doit pas contenir d'identifiants : {raw}");
+        bail!("URL must not contain credentials: {raw}");
     }
     Ok(match u.port() {
         Some(p) => format!("{}://{host}:{p}", u.scheme()),
@@ -245,7 +243,7 @@ pub fn origin(raw: &str) -> Result<String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// Les tests partagent l'environnement du processus (`GF_CONFIG_DIR`) : un seul à la fois.
+    /// Tests share the process environment (`GF_CONFIG_DIR`): serialize them.
     pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -268,7 +266,7 @@ pub(crate) mod tests {
                 client_id: "gfct".into(),
                 client_secret: None,
                 token_endpoint: "https://idp.acme.test/token".into(),
-                id_token: Some("MARQUEUR_ID_TOKEN".into()),
+                id_token: Some("MARKER_ID_TOKEN".into()),
                 refresh_token: None,
                 email: None,
             },
@@ -307,14 +305,14 @@ pub(crate) mod tests {
             "http://127.0.0.1:8080"
         );
         assert!(origin("http://git.acme.test").is_err());
-        assert!(origin("http://exemple.test").is_err());
+        assert!(origin("http://example.test").is_err());
         assert!(origin("ssh://git.acme.test").is_err());
         assert!(origin("https://u:p@git.acme.test").is_err());
         assert_eq!(origin("git.acme.test").unwrap(), "https://git.acme.test");
         assert!(origin("https://").is_err());
     }
 
-    /// D1 : dossier créé en 0700 (ou ramené à 0700), fichier en 0600, aucun résidu temporaire.
+    /// D1: directory created 0700 (or tightened to 0700), file 0600, no temp leftovers.
     #[cfg(unix)]
     #[test]
     fn d1_dir_0700_file_0600_atomic() {
@@ -333,13 +331,13 @@ pub(crate) mod tests {
         assert_eq!(dmode, 0o700);
         assert_eq!(fmode, 0o600);
 
-        // Dossier trop ouvert : ramené à 0700 à l'écriture suivante.
+        // Overly permissive directory: tightened to 0700 on next write.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         sample().save().unwrap();
         let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(dmode, 0o700);
 
-        // Aucun fichier temporaire laissé derrière.
+        // No temporary files left behind.
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -349,13 +347,13 @@ pub(crate) mod tests {
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert_eq!(
             Store::load().unwrap().hosts["https://git.acme.test"].id_token,
-            Some("MARQUEUR_ID_TOKEN".into())
+            Some("MARKER_ID_TOKEN".into())
         );
         drop(_l);
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// D1 : `hosts.json` remplacé par un lien symbolique → écriture refusée, cible intacte.
+    /// D1: `hosts.json` replaced by symlink -> write refused, target untouched.
     #[cfg(unix)]
     #[test]
     fn d1_refuses_symlinked_hosts_json() {
@@ -363,7 +361,7 @@ pub(crate) mod tests {
         let dir = temp_config_dir("d1-link");
         std::env::set_var("GF_CONFIG_DIR", &dir);
         ensure_dir(&dir).unwrap();
-        let victim = dir.join("victime.txt");
+        let victim = dir.join("victim.txt");
         fs::write(&victim, "intact").unwrap();
         std::os::unix::fs::symlink(&victim, dir.join("hosts.json")).unwrap();
         assert!(sample().save().is_err());
@@ -372,7 +370,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// D2 : `hosts.json` lisible par d'autres est ramené à 0600 à la lecture.
+    /// D2: overly permissive `hosts.json` is tightened to 0600 on read.
     #[cfg(unix)]
     #[test]
     fn d2_load_tightens_permissions() {
@@ -390,7 +388,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// D3 : le verrou est exclusif entre deux descripteurs (deux processus `gfct`).
+    /// D3: lock is exclusive across two descriptors (two `gfct` processes).
     #[cfg(unix)]
     #[test]
     fn d3_lock_is_exclusive() {
@@ -404,13 +402,13 @@ pub(crate) mod tests {
             .write(true)
             .open(dir.join("hosts.json.lock"))
             .unwrap();
-        // SAFETY : descripteur valide détenu par `other`.
+        // SAFETY: valid descriptor owned by `other`.
         let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(rc, -1, "le verrou devrait être tenu");
+        assert_eq!(rc, -1, "lock should be held");
         drop(held);
-        // SAFETY : idem.
+        // SAFETY: same.
         let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(rc, 0, "le verrou devrait être libre");
+        assert_eq!(rc, 0, "lock should be free");
         let _ = fs::remove_dir_all(&dir);
     }
 }

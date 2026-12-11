@@ -1,36 +1,36 @@
-//! Types partagés par le cœur, la passerelle et les modules (plan §2.2).
+//! Types shared by the core, gateway, and modules (plan §2.2).
 
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
 
 use crate::maintenance::OpGuard;
 
-/// État du durcissement d'un processus josh, vu par la passerelle.
+/// Hardening state of a josh process, as seen by the gateway.
 pub const JOSH_UNKNOWN: u8 = 0;
 pub const JOSH_HARDENED: u8 = 1;
 pub const JOSH_UNSAFE: u8 = 2;
 
-/// Longueur maximale d'un chemin de dépôt (octets).
+/// Maximum length of a repository path (bytes).
 pub const MAX_REPO_PATH: usize = 255;
-/// Nombre maximal de segments d'un chemin de dépôt.
+/// Maximum number of segments in a repository path.
 pub const MAX_REPO_SEGMENTS: usize = 4;
-/// Longueur maximale d'un segment.
+/// Maximum length of a segment.
 pub const MAX_SEGMENT: usize = 100;
 
-/// Suffixes de requête Git servis après `<dépôt>.git`.
+/// Git request suffixes served after `<repo>.git`.
 pub const GIT_SUFFIXES: &[&str] = &["/info/refs", "/git-upload-pack", "/git-receive-pack"];
 
-/// Chemin de dépôt déjà validé (§2.3). Seul constructeur : [`RepoPath::parse`].
+/// Already-validated repository path (§2.3). Only constructor: [`RepoPath::parse`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RepoPath(String);
 
 impl RepoPath {
-    /// `raw` = partie du chemin HTTP entre le premier `/` et `.git`, non décodée.
+    /// `raw` = part of the HTTP path between the leading `/` and `.git`, undecoded.
     ///
-    /// 1 à 4 segments séparés par `/`, 255 octets au plus ; chaque segment conforme à
-    /// `^[A-Za-z0-9._-]{1,100}$`, différent de `.` et `..`, ne commence pas par `-` et ne
-    /// finit pas par `.git`. Interdits partout : `%`, `@`, `:`, `~`, `\`, espace, `//` et tout
-    /// octet hors ASCII imprimable (couverts par la règle des segments).
+    /// 1 to 4 `/`-separated segments, at most 255 bytes; each segment matches
+    /// `^[A-Za-z0-9._-]{1,100}$`, is neither `.` nor `..`, does not start with `-`, and does
+    /// not end with `.git`. Forbidden everywhere: `%`, `@`, `:`, `~`, `\`, space, `//`, and
+    /// any byte outside printable ASCII (covered by the segment rule).
     pub fn parse(raw: &str) -> Option<RepoPath> {
         if raw.is_empty() || raw.len() > MAX_REPO_PATH {
             return None;
@@ -65,8 +65,8 @@ fn valid_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Découpe un chemin HTTP brut `/<dépôt>.git<suffixe>` : chemin du dépôt validé et suffixe
-/// (un de [`GIT_SUFFIXES`]). `None` : 404 avant toute identification.
+/// Splits a raw HTTP path `/<repo>.git<suffix>` into a validated repository path and suffix
+/// (one of [`GIT_SUFFIXES`]). `None`: 404 before authentication.
 pub fn parse_git_path(path: &str) -> Option<(RepoPath, &'static str)> {
     let rest = path.strip_prefix('/')?;
     let suffix = GIT_SUFFIXES.iter().copied().find(|s| rest.ends_with(s))?;
@@ -74,26 +74,30 @@ pub fn parse_git_path(path: &str) -> Option<(RepoPath, &'static str)> {
     Some((RepoPath::parse(repo)?, suffix))
 }
 
-/// Ce que la passerelle sait de la requête avant toute décision.
+/// What the gateway knows about a request before making any decision.
 pub struct RequestTarget<'a> {
-    /// En-tête Host, pour le journal seulement.
+    /// `Host` header, for logging only.
     pub host: &'a str,
-    /// Ex. `acme/company-brain`.
+    /// E.g. `acme/company-brain`.
     pub repo_path: &'a RepoPath,
 }
 
-/// Identité prouvée par le fournisseur d'identité.
+/// Identity proven by the identity provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedIdentity {
-    /// Identifiant utilisé dans les fichiers de droits. `^[a-z0-9][a-z0-9._-]*$`, sans préfixe
-    /// `agent-`.
+    /// Identifier used in permission files. `^[a-z0-9][a-z0-9._-]*$`, without `agent-` prefix.
     pub person: String,
-    /// Identifiant brut du sujet chez le fournisseur (revendication `sub`). Non vide, 255 octets
-    /// au plus, sans caractère de contrôle. Jamais utilisé dans les droits.
+    /// Raw subject identifier at the provider (`sub` claim). Non-empty, at most 255 bytes, no
+    /// control characters. Together with `issuer`, key in `.org/users.yaml`.
     pub external_subject: String,
+    /// Token issuer (`iss`). `None`: issuerless provider (`dev`, tests), whose `person` name
+    /// is kept as-is.
+    pub issuer: Option<String>,
+    /// Verified email, lowercased, if present.
+    pub email: Option<String>,
 }
 
-/// Identifiant de personne conforme aux fichiers de droits.
+/// Person identifier conforming to permission files.
 pub fn is_person_id(s: &str) -> bool {
     let mut c = s.chars();
     matches!(c.next(), Some(x) if x.is_ascii_lowercase() || x.is_ascii_digit())
@@ -101,7 +105,7 @@ pub fn is_person_id(s: &str) -> bool {
         && !s.starts_with("agent-")
 }
 
-/// Sujet externe admissible : non vide, 255 octets au plus, sans caractère de contrôle.
+/// Valid external subject: non-empty, at most 255 bytes, no control characters.
 pub fn is_external_subject(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.chars().any(char::is_control)
 }
@@ -109,32 +113,32 @@ pub fn is_external_subject(s: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
     Person(AuthenticatedIdentity),
-    /// → 401 + `WWW-Authenticate` ; motif au journal seulement.
+    /// → 401 + `WWW-Authenticate`; reason logged only.
     Refused(String),
-    /// → 503 sans `WWW-Authenticate`.
+    /// → 503 without `WWW-Authenticate`.
     Unavailable(String),
 }
 
-/// Le dépôt servi.
+/// The served repository.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TenantContext {
-    /// Identifiant de l'espace de travail. `^[a-z0-9][a-z0-9-]{0,63}$`. `default` en
-    /// mono-locataire, UUID en SaaS. Clé de cache et nom de dossier.
+    /// Workspace identifier. `^[a-z0-9][a-z0-9-]{0,63}$`. `default` in single-tenant mode,
+    /// UUID in SaaS. Cache key and directory name.
     pub id: String,
-    /// Chemin du dépôt chez josh et dans l'amont, sans `.git`.
+    /// Repository path at josh and upstream, without `.git`.
     pub repo: String,
-    /// Seule branche servie. Validée par [`valid_branch`](crate::valid_branch).
+    /// Single served branch. Validated by [`valid_branch`](crate::valid_branch).
     pub branch: String,
 }
 
 impl TenantContext {
-    /// Clé de tous les caches du cœur : `<id>\0<repo>`.
+    /// Key for all core caches: `<id>\0<repo>`.
     pub fn cache_key(&self) -> RepoKey {
         RepoKey(Arc::from(format!("{}\u{0}{}", self.id, self.repo)))
     }
 }
 
-/// Identifiant d'espace de travail admissible (clé de cache et nom de dossier).
+/// Valid workspace identifier (cache key and directory name).
 pub fn valid_tenant_id(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
@@ -153,18 +157,17 @@ impl RepoKey {
     }
 }
 
-/// Accès préparé à l'amont, opaque pour le cœur.
+/// Prepared upstream access, opaque to the core.
 #[derive(Clone, Default)]
 pub struct UpstreamAccess {
-    /// Valeur complète de l'en-tête `Authorization` que josh enverra à l'amont. `None` : sans
-    /// authentification.
+    /// Complete `Authorization` header value josh will send upstream. `None`: unauthenticated.
     pub authorization: Option<String>,
 }
 
 impl std::fmt::Debug for UpstreamAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = if self.authorization.is_some() {
-            "<présent>"
+            "<present>"
         } else {
             "<absent>"
         };
@@ -179,14 +182,14 @@ pub struct Resolution {
 
 #[derive(Debug)]
 pub enum TenantError {
-    /// → 404 uniforme.
+    /// → uniform 404.
     Unknown,
-    /// → 503 ; motif au journal seulement.
+    /// → 503; reason logged only.
     Unavailable(String),
 }
 
-/// Document de découverte (`/.well-known/oauth-protected-resource`) : il dit au client `gfct`
-/// où se connecter.
+/// Discovery document (`/.well-known/oauth-protected-resource`): tells the `gfct` CLI
+/// where to authenticate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProtectedResourceMetadata {
     pub resource: String,
@@ -197,20 +200,20 @@ pub struct ProtectedResourceMetadata {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JoshOp {
-    /// Clone, fetch, lecture des règles.
+    /// Clone, fetch, reading rules.
     Read,
     /// Push.
     Write,
 }
 
-/// josh a répondu 401 ou 403 : l'amont refuse l'accès fourni. La passerelle rend 502 (jamais
-/// 401 : `git` effacerait le jeton de l'utilisateur) et appelle `tenants.upstream_denied`.
+/// josh returned 401 or 403: upstream refused the supplied credentials. The gateway returns 502
+/// (never 401: `git` would erase the user's token) and calls `tenants.upstream_denied`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UpstreamDenied(pub u16);
 
 impl std::fmt::Display for UpstreamDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "l'amont refuse l'accès (josh a répondu {})", self.0)
+        write!(f, "upstream refused access (josh returned {})", self.0)
     }
 }
 
@@ -224,12 +227,12 @@ pub enum JoshError {
     Unavailable(String),
 }
 
-/// Bail sur un josh prêt. Tant qu'il vit : pas d'arrêt du processus, pas de suppression de son
-/// dossier, et (pour `Write`) pas de regroupement des paquets.
+/// Lease on a ready josh instance. While held: no process stop, no directory deletion,
+/// and (for `Write`) no packfile repack.
 pub struct JoshLease {
-    /// Ex. `http://127.0.0.1:18003`, sans `/` final.
+    /// E.g. `http://127.0.0.1:18003`, without trailing `/`.
     pub base_url: String,
-    /// État du durcissement de CE processus josh (inconnu, vérifié, dangereux).
+    /// Hardening state of THIS josh process (unknown, verified, unsafe).
     pub hardening: Arc<AtomicU8>,
     op: Option<OpGuard>,
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -258,8 +261,8 @@ impl JoshLease {
 
 impl Drop for JoshLease {
     fn drop(&mut self) {
-        // D'abord la garde d'opération (fin de l'opération, comptage des paquets), puis la
-        // libération du processus.
+        // First drop the op guard (operation finished, pack count updated), then release
+        // the process.
         drop(self.op.take());
         if let Some(f) = self.release.take() {
             f();
@@ -275,7 +278,7 @@ impl std::fmt::Debug for JoshLease {
     }
 }
 
-/// Tout ce qu'il faut pour parler d'un dépôt à josh pendant une requête.
+/// Everything needed to talk to josh about a repository during a request.
 #[derive(Debug)]
 pub struct RepoSession {
     pub tenant: TenantContext,
@@ -364,13 +367,13 @@ mod tests {
             "a\\b",
             "a\tb",
             "a\u{0}b",
-            "é/b",
+            "\u{00e9}/b",
             "a/b\r\nX: 1",
             seg101.as_str(),
             too_long.as_str(),
         ];
         for b in bad {
-            assert!(RepoPath::parse(b).is_none(), "{b:?} accepté");
+            assert!(RepoPath::parse(b).is_none(), "{b:?} accepted");
         }
     }
 
@@ -429,7 +432,7 @@ mod tests {
             authorization: Some("Basic c2VjcmV0".into()),
         };
         let s = format!("{a:?}");
-        assert!(!s.contains("c2VjcmV0") && s.contains("présent"), "{s}");
+        assert!(!s.contains("c2VjcmV0") && s.contains("present"), "{s}");
         assert!(format!("{:?}", UpstreamAccess::default()).contains("absent"));
     }
 

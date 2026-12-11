@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Remplace le navigateur pour `gfct auth login` (variable BROWSER) : suit la connexion du faux
-# fournisseur d'identité jusqu'à l'écoute locale de gfct.
+# Browser replacement for `gfct auth login` (BROWSER env var): follows the mock identity
+# provider login flow through to gfct's local callback listener.
 #
-# Usage (par gfct) : fake-browser.sh <adresse d'autorisation>
-#   FAKE_BROWSER_USER : identité à connecter (alice, bob, etienne), passée en login_hint
-#   FAKE_BROWSER_CA   : autorité du faux fournisseur (fichier PEM)
+# Usage (by gfct): fake-browser.sh <authorization URL>
+#   FAKE_BROWSER_USER: identity to log in (alice, bob, etienne), passed as login_hint
+#   FAKE_BROWSER_CA  : mock provider CA certificate (PEM file)
 set -euo pipefail
 
-url="${1:?usage : fake-browser.sh <adresse>}"
-: "${FAKE_BROWSER_USER:?FAKE_BROWSER_USER manquant}"
-: "${FAKE_BROWSER_CA:?FAKE_BROWSER_CA manquant}"
+url="${1:?usage: fake-browser.sh <url>}"
+: "${FAKE_BROWSER_USER:?FAKE_BROWSER_USER missing}"
+: "${FAKE_BROWSER_CA:?FAKE_BROWSER_CA missing}"
 
 curl -sS -L --cacert "$FAKE_BROWSER_CA" --max-redirs 5 -o /dev/null \
   "${url}&login_hint=${FAKE_BROWSER_USER}"

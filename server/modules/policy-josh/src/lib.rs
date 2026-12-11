@@ -1,9 +1,9 @@
-//! Module `policy-josh` : source des règles par josh (ancien `JoshSource`).
+//! `policy-josh` module: rules source via josh (formerly `JoshSource`).
 //!
-//! Tête par l'interface de requêtes de josh (GraphQL), fichiers de droits par `git fetch` de la
-//! vue des droits épinglée sur H, dans un dépôt nu local par dépôt servi :
-//! `<state_dir>/acl/<espace de travail>/<dépôt>.git`. Toute l'adresse et l'accès amont viennent
-//! de la [`RepoSession`] ; le module ne lit aucune variable d'environnement.
+//! Branch tip via josh's GraphQL endpoint, permission files via `git fetch` of the rights view
+//! pinned at H into a per-repo local bare repository:
+//! `<state_dir>/acl/<workspace>/<repo>.git`. All URLs and upstream credentials come from
+//! [`RepoSession`]; this module reads no environment variables.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -20,19 +20,18 @@ use tokio::process::Command;
 
 pub use gitacl_core::UpstreamDenied;
 
-/// L'erreur vient-elle d'un refus d'accès de l'amont (401/403) ?
+/// Did the error come from an upstream access refusal (401/403)?
 pub fn is_upstream_denied(e: &anyhow::Error) -> bool {
     e.chain()
         .any(|c| c.downcast_ref::<UpstreamDenied>().is_some())
 }
 
-/// Lecture par josh : tête par son interface de requêtes, règles par `git fetch` de l'adresse
-/// épinglée sur H, dans un dépôt nu local par dépôt servi
-/// (`<state_dir>/acl/<espace de travail>/<dépôt>.git`).
+/// Reads through josh: tip via GraphQL, rules via `git fetch` of the URL pinned at H,
+/// into a local bare repository per served repo (`<state_dir>/acl/<workspace>/<repo>.git`).
 pub struct JoshPolicy {
     state_dir: PathBuf,
     http: reqwest::Client,
-    /// Dépôts locaux déjà créés.
+    /// Local bare repositories already initialized.
     ready: Mutex<HashSet<PathBuf>>,
 }
 
@@ -47,8 +46,8 @@ impl JoshPolicy {
         }
     }
 
-    /// Dépôt local des règles du dépôt servi. Le chemin du dépôt a été validé (`RepoPath`) et
-    /// l'identifiant d'espace de travail aussi : ni `..`, ni chemin absolu.
+    /// Local rules repo for the served repository. Both repo path (`RepoPath`) and workspace ID
+    /// are validated: no `..`, no absolute path.
     pub fn git_dir(&self, s: &RepoSession) -> PathBuf {
         self.state_dir
             .join("acl")
@@ -56,7 +55,7 @@ impl JoshPolicy {
             .join(format!("{}.git", s.tenant.repo))
     }
 
-    /// Crée le dépôt nu local s'il manque (appelé sous le verrou de lecture du dépôt).
+    /// Creates the local bare repo if missing (called under the repository loading lock).
     async fn local(&self, s: &RepoSession) -> Result<PathBuf> {
         let dir = self.git_dir(s);
         if self.ready.lock().unwrap().contains(&dir) {
@@ -68,9 +67,9 @@ impl JoshPolicy {
                 .split('/')
                 .any(|p| p.is_empty() || p == "." || p == "..")
         {
-            bail!("espace de travail ou dépôt invalide");
+            bail!("invalid workspace or repository");
         }
-        // Chaque niveau est privé (0700, à nous, pas un lien symbolique).
+        // Every level is private (0700, owned by us, not a symlink).
         let mut cur = self.state_dir.join("acl");
         private_dir(&cur)?;
         cur = cur.join(&s.tenant.id);
@@ -88,14 +87,14 @@ impl JoshPolicy {
         Ok(dir)
     }
 
-    /// `git` isolé (gitcmd) : jamais de nettoyage automatique (les états anciens de la vue des
-    /// droits doivent rester lisibles), jeton passé par l'environnement.
+    /// Isolated `git` (gitcmd): no automatic gc (historical states of the rights view must
+    /// remain readable), token passed via environment.
     fn git(&self, dir: &Path, s: &RepoSession) -> Command {
         let auth = s.upstream.authorization.clone().map(Secret::new);
         gitcmd::git_command(dir, auth.as_ref())
     }
 
-    /// Requête à l'interface de requêtes de josh ; renvoie `data`.
+    /// Queries josh's GraphQL endpoint; returns `data`.
     async fn graphql(&self, s: &RepoSession, query: &str) -> Result<serde_json::Value> {
         let url = s.graphql_url();
         let mut req = self
@@ -109,25 +108,27 @@ impl JoshPolicy {
         let resp = req
             .send()
             .await
-            .context("josh injoignable (interface de requêtes)")?;
+            .context("josh unreachable (GraphQL endpoint)")?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(anyhow::Error::new(UpstreamDenied(status.as_u16())))
-                .context("interface de requêtes de josh");
+                .context("josh GraphQL endpoint");
         }
         let body = resp.bytes().await?;
         if !status.is_success() {
             bail!(
-                "josh a répondu {status} : {}",
+                "josh returned {status}: {}",
                 loggable(&String::from_utf8_lossy(&body), 300)
             );
         }
         let v: serde_json::Value =
-            serde_json::from_slice(&body).context("réponse GraphQL non JSON")?;
+            serde_json::from_slice(&body).context("non-JSON GraphQL response")?;
         if let Some(errors) = v.get("errors").filter(|e| !e.is_null()) {
-            bail!("josh : {}", loggable(&errors.to_string(), 300));
+            bail!("josh: {}", loggable(&errors.to_string(), 300));
         }
-        v.get("data").cloned().context("réponse GraphQL sans data")
+        v.get("data")
+            .cloned()
+            .context("GraphQL response missing data")
     }
 
     async fn read_tree(
@@ -139,21 +140,21 @@ impl JoshPolicy {
         let listing = run(self.git(dir, s).args(["ls-tree", "-r", "-z", "-l", tree])).await?;
         let mut files = Vec::new();
         for entry in listing.split('\0').filter(|e| !e.is_empty()) {
-            // "<mode> <type> <sha> <taille>\t<path>"
+            // "<mode> <type> <sha> <size>\t<path>"
             let (meta, path) = entry
                 .split_once('\t')
-                .context("sortie ls-tree inattendue")?;
+                .context("unexpected ls-tree output")?;
             let mut parts = meta.split_whitespace();
             let (_mode, kind, sha, size) = (parts.next(), parts.next(), parts.next(), parts.next());
             if kind != Some("blob") {
                 continue;
             }
-            let sha = sha.context("sortie ls-tree inattendue")?;
-            // Fichier de droits trop gros (SEC-26.4) : jamais lu en mémoire.
+            let sha = sha.context("unexpected ls-tree output")?;
+            // Oversized permission file (SEC-26.4): never read into memory.
             let size: u64 = size.and_then(|n| n.parse().ok()).unwrap_or(u64::MAX);
             if size > acl::push_policy::MAX_RIGHTS_FILE_BYTES {
                 bail!(
-                    "fichier de droits de {size} octets (limite {} octets)",
+                    "permission file is {size} bytes (limit {} bytes)",
                     acl::push_policy::MAX_RIGHTS_FILE_BYTES
                 );
             }
@@ -168,9 +169,9 @@ fn hash_of(v: &serde_json::Value) -> Result<String> {
     let h = v
         .get("hash")
         .and_then(|h| h.as_str())
-        .context("identifiant absent")?;
+        .context("missing hash")?;
     if !is_commit_id(h) {
-        bail!("identifiant inattendu : {h:?}");
+        bail!("unexpected commit id: {h:?}");
     }
     Ok(h.to_string())
 }
@@ -178,23 +179,23 @@ fn hash_of(v: &serde_json::Value) -> Result<String> {
 fn parents_of(v: &serde_json::Value) -> Result<Vec<String>> {
     v.get("parents")
         .and_then(|p| p.as_array())
-        .context("parents absents")?
+        .context("missing parents")?
         .iter()
         .map(hash_of)
         .collect()
 }
 
-/// Lit l'historique de la vue des droits (`data.rev.rev.history`) : commit de la vue, commit
-/// d'origine et ses parents.
+/// Parses rights-view history (`data.rev.rev.history`): filtered commit, original commit,
+/// and its parents.
 pub fn parse_rights_log(data: &serde_json::Value) -> Result<Vec<RightsLogEntry>> {
     let history = data
         .pointer("/rev/rev/history")
         .and_then(|h| h.as_array())
-        .context("historique des droits absent")?;
+        .context("missing rights history")?;
     history
         .iter()
         .map(|e| {
-            let original = e.get("rev").context("commit d'origine absent")?;
+            let original = e.get("rev").context("missing original commit")?;
             Ok(RightsLogEntry {
                 filtered: hash_of(e)?,
                 original: hash_of(original)?,
@@ -204,28 +205,28 @@ pub fn parse_rights_log(data: &serde_json::Value) -> Result<Vec<RightsLogEntry>>
         .collect()
 }
 
-/// Lit `data.rev.history` : commits par le premier parent avec leurs parents.
+/// Parses `data.rev.history`: first-parent commits with their parents.
 pub fn parse_first_parent(data: &serde_json::Value) -> Result<Vec<(String, Vec<String>)>> {
     data.pointer("/rev/history")
         .and_then(|h| h.as_array())
-        .context("historique absent")?
+        .context("missing history")?
         .iter()
         .map(|e| Ok((hash_of(e)?, parents_of(e)?)))
         .collect()
 }
 
-/// Lit `data.rev.hash` dans la réponse de l'interface de requêtes de josh.
+/// Parses `data.rev.hash` from josh's GraphQL response.
 pub fn parse_head_response(body: &[u8]) -> Result<String> {
-    let v: serde_json::Value = serde_json::from_slice(body).context("réponse GraphQL non JSON")?;
+    let v: serde_json::Value = serde_json::from_slice(body).context("non-JSON GraphQL response")?;
     if let Some(errors) = v.get("errors").filter(|e| !e.is_null()) {
-        bail!("josh : {errors}");
+        bail!("josh: {errors}");
     }
     let hash = v
         .pointer("/data/rev/hash")
         .and_then(|h| h.as_str())
-        .context("branche introuvable chez josh (data.rev.hash absent)")?;
+        .context("branch not found at josh (missing data.rev.hash)")?;
     if !is_commit_id(hash) {
-        bail!("identifiant de tête inattendu : {hash:?}");
+        bail!("unexpected tip commit id: {hash:?}");
     }
     Ok(hash.to_string())
 }
@@ -233,9 +234,9 @@ pub fn parse_head_response(body: &[u8]) -> Result<String> {
 impl PolicyStore for JoshPolicy {
     async fn head(&self, s: &RepoSession) -> Result<String> {
         let url = s.graphql_url();
-        // La branche est validée à la configuration : pas de guillemet ni d'antislash.
+        // Branch is validated at config time: no quotes or backslashes.
         if !valid_branch(&s.tenant.branch) {
-            bail!("branche invalide");
+            bail!("invalid branch");
         }
         let query = format!(
             "{{ rev(at: \"refs/heads/{}\") {{ hash }} }}",
@@ -249,16 +250,16 @@ impl PolicyStore for JoshPolicy {
         if let Some(auth) = &s.upstream.authorization {
             req = req.header("authorization", auth.as_str());
         }
-        let resp = req.send().await.context("josh injoignable (tête)")?;
+        let resp = req.send().await.context("josh unreachable (head)")?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
             return Err(anyhow::Error::new(UpstreamDenied(status.as_u16())))
-                .context("lecture de la tête");
+                .context("reading branch tip");
         }
         let body = resp.bytes().await?;
         if !status.is_success() {
             bail!(
-                "josh a répondu {status} à la lecture de la tête : {}",
+                "josh returned {status} reading tip: {}",
                 loggable(String::from_utf8_lossy(&body).trim(), 300)
             );
         }
@@ -271,7 +272,7 @@ impl PolicyStore for JoshPolicy {
         head: &str,
     ) -> Result<(String, Vec<(String, String)>)> {
         if !is_commit_id(head) {
-            bail!("identifiant de commit invalide : {head:?}");
+            bail!("invalid commit id: {head:?}");
         }
         let dir = self.local(s).await?;
         let url = s.pinned_url(head, ACL_FILTER);
@@ -285,7 +286,7 @@ impl PolicyStore for JoshPolicy {
             &refspec,
         ]))
         .await
-        .context("fetch des règles au commit épinglé via Josh")?;
+        .context("fetching rules at pinned commit via Josh")?;
         let tree = run(self
             .git(&dir, s)
             .args(["rev-parse", &format!("{LOCAL_REF}^{{tree}}")]))
@@ -302,17 +303,14 @@ impl PolicyStore for JoshPolicy {
         limit: usize,
     ) -> Result<Vec<RightsLogEntry>> {
         if !is_commit_id(head) {
-            bail!("identifiant de commit invalide : {head:?}");
+            bail!("invalid commit id: {head:?}");
         }
-        // Le filtre des droits ne contient ni guillemet ni antislash.
+        // The rights filter contains no quotes or backslashes.
         let query = format!(
             "{{ rev(at: \"{head}\") {{ rev(filter: \"{ACL_FILTER}\") {{ history(limit: {limit}) \
              {{ hash rev(original: true) {{ hash parents {{ hash }} }} }} }} }} }}"
         );
-        let data = self
-            .graphql(s, &query)
-            .await
-            .context("historique des droits")?;
+        let data = self.graphql(s, &query).await.context("rights history")?;
         parse_rights_log(&data)
     }
 
@@ -322,7 +320,7 @@ impl PolicyStore for JoshPolicy {
         filtered: &str,
     ) -> Result<(String, Vec<(String, String)>)> {
         if !is_commit_id(filtered) {
-            bail!("identifiant de commit invalide : {filtered:?}");
+            bail!("invalid commit id: {filtered:?}");
         }
         let dir = self.local(s).await?;
         let tree =
@@ -330,7 +328,7 @@ impl PolicyStore for JoshPolicy {
                 .git(&dir, s)
                 .args(["rev-parse", "--verify", &format!("{filtered}^{{tree}}")]))
             .await
-            .context("état des droits absent du dépôt local")?;
+            .context("permission state missing from local repo")?;
         let tree = tree.trim().to_string();
         let files = self.read_tree(&dir, s, &tree).await?;
         Ok((tree, files))
@@ -343,15 +341,12 @@ impl PolicyStore for JoshPolicy {
         limit: usize,
     ) -> Result<Vec<(String, Vec<String>)>> {
         if !is_commit_id(from) {
-            bail!("identifiant de commit invalide : {from:?}");
+            bail!("invalid commit id: {from:?}");
         }
         let query = format!(
             "{{ rev(at: \"{from}\") {{ history(limit: {limit}) {{ hash parents {{ hash }} }} }} }}"
         );
-        let data = self
-            .graphql(s, &query)
-            .await
-            .context("historique de main")?;
+        let data = self.graphql(s, &query).await.context("main history")?;
         parse_first_parent(&data)
     }
 
@@ -362,30 +357,27 @@ impl PolicyStore for JoshPolicy {
         limit: usize,
     ) -> Result<Vec<CommitRenames>> {
         if !is_commit_id(from) {
-            bail!("identifiant de commit invalide : {from:?}");
+            bail!("invalid commit id: {from:?}");
         }
         let query = format!(
             "{{ rev(at: \"{from}\") {{ history(limit: {limit}) {{ hash parents {{ hash }} \
              changedFiles {{ from {{ path hash }} to {{ path hash }} }} }} }} }}"
         );
-        let data = self
-            .graphql(s, &query)
-            .await
-            .context("renommages de main")?;
+        let data = self.graphql(s, &query).await.context("main renames")?;
         parse_renames(&data)
     }
 
     async fn all_paths_at(&self, s: &RepoSession, head: &str) -> Result<Vec<String>> {
         if !is_commit_id(head) {
-            bail!("identifiant de commit invalide : {head:?}");
+            bail!("invalid commit id: {head:?}");
         }
         let query = format!("{{ rev(at: \"{head}\") {{ files {{ path }} }} }}");
-        let data = self.graphql(s, &query).await.context("fichiers de main")?;
+        let data = self.graphql(s, &query).await.context("main files")?;
         parse_paths(&data)
     }
 }
 
-/// Lit `data.rev.history` avec les fichiers changés : renommages exacts de chaque commit.
+/// Parses `data.rev.history` with changed files: exact renames for each commit.
 pub fn parse_renames(data: &serde_json::Value) -> Result<Vec<CommitRenames>> {
     let side = |v: &serde_json::Value| -> Result<Option<(String, String)>> {
         if v.is_null() {
@@ -394,16 +386,16 @@ pub fn parse_renames(data: &serde_json::Value) -> Result<Vec<CommitRenames>> {
         let path = v
             .get("path")
             .and_then(|p| p.as_str())
-            .context("chemin absent")?;
+            .context("missing path")?;
         let hash = v
             .get("hash")
             .and_then(|p| p.as_str())
-            .context("contenu absent")?;
+            .context("missing hash")?;
         Ok(Some((path.to_string(), hash.to_string())))
     };
     data.pointer("/rev/history")
         .and_then(|h| h.as_array())
-        .context("historique absent")?
+        .context("missing history")?
         .iter()
         .map(|e| {
             let mut deleted = Vec::new();
@@ -411,7 +403,7 @@ pub fn parse_renames(data: &serde_json::Value) -> Result<Vec<CommitRenames>> {
             let changed = e
                 .get("changedFiles")
                 .and_then(|c| c.as_array())
-                .context("fichiers changés absents")?;
+                .context("missing changedFiles")?;
             for c in changed {
                 let null = serde_json::Value::Null;
                 let from = side(c.get("from").unwrap_or(&null))?;
@@ -435,25 +427,25 @@ pub fn parse_renames(data: &serde_json::Value) -> Result<Vec<CommitRenames>> {
         .collect()
 }
 
-/// Lit `data.rev.files` : chemins de tous les fichiers.
+/// Parses `data.rev.files`: paths of all files.
 pub fn parse_paths(data: &serde_json::Value) -> Result<Vec<String>> {
     data.pointer("/rev/files")
         .and_then(|h| h.as_array())
-        .context("liste des fichiers absente")?
+        .context("missing file list")?
         .iter()
         .map(|f| {
             f.get("path")
                 .and_then(|p| p.as_str())
                 .map(str::to_string)
-                .context("chemin absent")
+                .context("missing path")
         })
         .collect()
 }
 
-/// Commande git bornée dans le temps (gitcmd) ; jamais l'environnement dans l'erreur.
+/// Time-bounded git command (gitcmd); never includes environment in errors.
 async fn run(cmd: &mut Command) -> Result<String> {
     let out = gitcmd::run(cmd, Input::None).await?;
-    String::from_utf8(out).context("sortie git non UTF-8")
+    String::from_utf8(out).context("non-UTF-8 git output")
 }
 
 #[cfg(test)]
@@ -534,7 +526,7 @@ mod tests {
 
     #[test]
     fn local_rules_repository_is_per_tenant() {
-        let p = JoshPolicy::new(PathBuf::from("/etat"), reqwest::Client::new());
+        let p = JoshPolicy::new(PathBuf::from("/state"), reqwest::Client::new());
         let s = RepoSession {
             tenant: gitacl_core::TenantContext {
                 id: "default".into(),
@@ -546,7 +538,7 @@ mod tests {
         };
         assert_eq!(
             p.git_dir(&s),
-            PathBuf::from("/etat/acl/default/acme/brain.git")
+            PathBuf::from("/state/acl/default/acme/brain.git")
         );
     }
 
@@ -557,6 +549,6 @@ mod tests {
             .context("b")
             .unwrap_err();
         assert!(is_upstream_denied(&e));
-        assert!(!is_upstream_denied(&anyhow::anyhow!("autre")));
+        assert!(!is_upstream_denied(&anyhow::anyhow!("other")));
     }
 }

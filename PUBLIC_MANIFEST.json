@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "repository": "gitfacet/gitfacet-server",
-  "source_commit": "6db8869ae18917caae98a54ad2590eb399ae58d9",
-  "oss_tree_sha256": "dc1126624f08502371932bf6784871d97d8ccf4107c812966aeabd873491f3fd",
+  "source_commit": "a384876c1a3fc42476a5054a9b034108010f1c7a",
+  "oss_tree_sha256": "ec9ca8e61a1979fea6a003b99ca07ff84e0a4f526dc0e5ba7b37917d16704679",
   "versions": {
     "JOSH_DIGEST": "sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b",
     "JOSH_TAG": "r26.08.28",

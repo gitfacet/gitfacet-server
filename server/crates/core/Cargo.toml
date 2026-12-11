@@ -3,7 +3,7 @@ name = "gitacl-core"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Cœur de git-acl : types, interfaces des modules, mémoire des règles, chemin de dépôt, entretien des paquets de josh."
+description = "git-acl core: types, module interfaces, rule cache, repository paths, josh pack maintenance."
 
 [lib]
 name = "gitacl_core"

@@ -1,25 +1,24 @@
-//! Tête de la branche servie et règles d'accès à un commit donné, lues par josh.
+//! Tip of the served branch and access rules at a given commit, read through josh.
 //!
-//! Pour chaque requête, la passerelle lit une seule fois la tête H (identifiant d'origine)
-//! puis les règles **du commit H**, par l'adresse de josh épinglée sur H
-//! (`…/<dépôt>.git@<H>:[::**/.permissions,::.org/].git`). Les règles d'un commit ne changent
-//! jamais : la mémoire est rangée par H, sans durée de vie, de taille bornée. Des règles
-//! invalides à H sont un refus (503) : jamais de repli sur les règles d'un autre commit.
+//! For each request, the gateway reads the tip H (original commit SHA) once and then loads the
+//! rules **at commit H**, via josh's URL pinned at H
+//! (`…/<repo>.git@<H>:[::**/.permissions,::.org/].git`). A commit's rules never change: the
+//! cache is keyed by H, without a TTL, and bounded in size. Invalid rules at H are a refusal
+//! (503): never fall back to another commit's rules.
 //!
-//! Coupure dans le temps (design.md, section 7) : l'historique des états des droits jusqu'à H
-//! est lu auprès de josh seulement. L'interface de requêtes de josh donne, en une requête, la
-//! liste des commits de la vue des droits avec l'identifiant d'origine de chacun (le commit de
-//! `main` où les droits ont changé) ; le contenu de chaque état vient du dépôt local des
-//! règles, rempli par la récupération de la vue des droits épinglée sur H, qui apporte tout
-//! son historique. Le filtre par périodes en est déduit (`acl::RightsHistory::view`). Quand il
-//! a des bornes, la passerelle vérifie par la même interface que `main` est linéaire depuis la
-//! plus ancienne : sinon 503. Le résultat est gardé en mémoire par (H, identité).
-
+//! History cutoff (design section 7): the history of permission states up to H is read from
+//! josh alone. Josh's GraphQL endpoint returns, in a single query, the list of rights-view
+//! commits with each one's original commit ID (the commit on `main` where permissions changed);
+//! the content of each state comes from the local rules repo, populated by fetching the rights
+//! view pinned at H, which brings its full history. The per-period filter is computed from it
+//! (`acl::RightsHistory::view`). When it has boundaries, the gateway verifies via the same
+//! interface that `main` is linear since the oldest boundary; otherwise 503. The result is
+//! cached by `(H, identity)`.
 //!
-//! Toutes les mémoires sont rangées par dépôt servi ([`RepoKey`]) en tête de clé : deux
-//! espaces de travail au même commit ont deux entrées distinctes. Les tailles maximales restent
-//! globales. Le verrou de lecture des règles est un verrou par dépôt (table bornée à
-//! [`LOADING_LOCKS_KEPT`] entrées) : un dépôt lent ne bloque pas les autres.
+//! All caches are keyed by served repository ([`RepoKey`]) first: two workspaces at the same
+//! commit have distinct entries. Maximum sizes remain global. The rules-loading lock is
+//! per-repository (table bounded to [`LOADING_LOCKS_KEPT`] entries): a slow repository never
+//! blocks others.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -31,39 +30,39 @@ use anyhow::Result;
 use crate::traits::PolicyStore;
 use crate::types::{RepoKey, RepoSession};
 
-/// Nombre de commits dont les règles sont gardées en mémoire.
+/// Number of commits whose rules are cached in memory.
 const HEADS_KEPT: usize = 256;
-/// Nombre de vues (tête, identité) gardées en mémoire.
+/// Number of views `(head, identity)` cached in memory.
 const VIEWS_KEPT: usize = 4096;
-/// Nombre de têtes dont l'historique des droits et la linéarité sont gardés en mémoire.
+/// Number of heads whose rights history and linearity are cached in memory.
 const HISTORIES_KEPT: usize = 64;
-/// États des droits déjà lus, par commit de la vue des droits.
+/// Previously parsed permission states, keyed by rights-view commit.
 const STATES_KEPT: usize = 8192;
-/// Limite de lecture de l'historique des droits (nombre de changements de droits). Au-delà,
-/// les états plus anciens ne sont pas lus et rien n'est visible avant le plus ancien état lu :
-/// vue plus restreinte, jamais plus large.
+/// Limit on reading the rights history (number of permission changes). Beyond this, older
+/// states are not read and nothing is visible before the oldest read state: narrower view,
+/// never wider.
 pub const MAX_RIGHTS_LOG: usize = 5000;
-/// Commits lus par requête quand la passerelle parcourt `main` par le premier parent.
+/// Commits read per query when walking `main` along first parents.
 pub const CHAIN_PAGE: usize = 2000;
-/// Nombre maximal de commits parcourus pour vérifier la linéarité d'une nouvelle tête (hors
-/// parties déjà vérifiées pour une tête antérieure). Au-delà, une borne non atteinte donne 503.
+/// Maximum commits walked to verify linearity of a new head (excluding segments already
+/// verified for an earlier head). Beyond this, an unreached boundary returns 503.
 pub const MAX_CHAIN_WALK: usize = 200_000;
-/// Commits lus par requête quand la passerelle cherche les renommages exacts de `main`.
+/// Commits read per query when searching for exact renames on `main`.
 pub const RENAMES_PAGE: usize = 500;
 
-/// Pourquoi les règles d'un commit ne sont pas disponibles. Dans les deux cas : 503.
+/// Why a commit's rules are unavailable. In both cases: 503.
 #[derive(Debug, Clone)]
 pub enum RulesError {
-    /// josh ou git n'a pas répondu (non mémorisé : réessayé à la requête suivante).
+    /// josh or git did not respond (not cached: retried on next request).
     Unavailable(String),
-    /// Fichiers de droits invalides au commit `head` (mémorisé : ce commit ne changera pas).
+    /// Invalid permission files at commit `head` (cached: this commit will never change).
     Invalid { head: String, reason: String },
-    /// L'amont refuse l'accès fourni (josh a répondu 401 ou 403 ; non mémorisé) : la passerelle
-    /// répond 502 et prévient le résolveur de locataires.
+    /// Upstream refused the supplied credentials (josh returned 401 or 403; not cached):
+    /// gateway responds 502 and notifies the tenant resolver.
     UpstreamDenied(u16),
 }
 
-/// Erreur d'une source de règles : refus de l'amont reconnu, sinon « indisponible ».
+/// Maps a policy-store error: recognizes upstream denial, otherwise "unavailable".
 pub fn source_error(e: anyhow::Error) -> RulesError {
     match e
         .chain()
@@ -77,24 +76,21 @@ pub fn source_error(e: anyhow::Error) -> RulesError {
 impl std::fmt::Display for RulesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RulesError::Unavailable(e) => write!(f, "règles illisibles : {e}"),
+            RulesError::Unavailable(e) => write!(f, "rules unreadable: {e}"),
             RulesError::UpstreamDenied(code) => {
                 write!(
                     f,
-                    "règles illisibles : l'amont refuse l'accès (josh a répondu {code})"
+                    "rules unreadable: upstream refused access (josh returned {code})"
                 )
             }
             RulesError::Invalid { head, reason } => {
-                write!(
-                    f,
-                    "fichiers de droits invalides au commit {head} : {reason}"
-                )
+                write!(f, "invalid permission files at commit {head}: {reason}")
             }
         }
     }
 }
 
-/// Un commit de `main` et ses renommages exacts (ancien chemin, nouveau chemin).
+/// A commit on `main` and its exact renames `(old_path, new_path)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRenames {
     pub commit: String,
@@ -102,8 +98,8 @@ pub struct CommitRenames {
     pub renames: Vec<(String, String)>,
 }
 
-/// Apparie les fichiers supprimés et ajoutés d'un commit qui ont le même contenu : d'abord à
-/// nom de fichier égal, puis dans l'ordre des chemins. Chaque chemin sert au plus une fois.
+/// Pairs deleted and added files in a commit that share the same content hash: identical
+/// filename first, then path order. Each path is used at most once.
 pub fn pair_renames(
     deleted: &[(String, String)],
     added: &[(String, String)],
@@ -143,25 +139,25 @@ pub fn pair_renames(
     out
 }
 
-/// Un commit de la vue des droits et le commit d'origine de `main` qui l'a produit.
+/// A commit in the rights view and the original commit on `main` that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RightsLogEntry {
-    /// Identifiant dans la vue des droits (`…@H:[::**/.permissions,::.org/]`).
+    /// Commit ID in the rights view (`…@H:[::**/.permissions,::.org/]`).
     pub filtered: String,
-    /// Identifiant d'origine, dans `main`.
+    /// Original commit ID on `main`.
     pub original: String,
-    /// Parents d'origine (vide : premier commit de `main`).
+    /// Original parents (empty: first commit on `main`).
     pub parents: Vec<String>,
 }
 
-/// Pourquoi la vue d'une identité n'est pas servie.
+/// Why an identity's view cannot be served.
 #[derive(Debug, Clone)]
 pub enum ViewError {
-    /// Règles de la tête ou historique illisibles, ou règles invalides : 503.
+    /// Tip rules or history unreadable, or rules invalid: 503.
     Rules(RulesError),
-    /// Filtre impossible à écrire (chemin non représentable, trop long) : 500 ou 503.
+    /// Filter cannot be constructed (unrepresentable path, too long): 500 or 503.
     Period(PeriodError),
-    /// Commit de fusion ou borne hors du premier parent de `main` après la plus ancienne borne.
+    /// Merge commit or boundary off `main`'s first-parent chain after the oldest boundary.
     NonLinear { periods: usize },
 }
 
@@ -172,20 +168,20 @@ impl std::fmt::Display for ViewError {
             ViewError::Period(e) => write!(f, "{e}"),
             ViewError::NonLinear { periods } => write!(
                 f,
-                "historique non linéaire sur main après la plus ancienne borne ({periods} périodes)"
+                "non-linear history on main after the oldest boundary ({periods} periods)"
             ),
         }
     }
 }
 
-/// Partie linéaire de `main` sous une tête : commits de droits atteints par le premier parent
-/// sans traverser de fusion (une fusion qui est elle-même un commit de droits est comprise).
+/// Linear suffix of `main` below a head: rights commits reached along first parents without
+/// crossing a merge (a merge that is itself a rights commit is included).
 #[derive(Debug, Default)]
 struct Chain {
     linear: HashSet<String>,
 }
 
-/// Petite table bornée : la plus ancienne entrée sort quand elle est pleine.
+/// Small bounded map: evicts the oldest inserted entry when full.
 pub struct Bounded<K, V> {
     max: usize,
     map: HashMap<K, V>,
@@ -228,33 +224,33 @@ impl<K: Eq + Hash + Clone, V: Clone> Bounded<K, V> {
 
 type Rules = Result<Arc<Acl>, RulesError>;
 
-/// Vue d'une identité à une tête : filtre et bornes, aucun accès, ou refus.
+/// View for an identity at a head: filter and boundaries, no access, or refusal.
 type ViewResult = Result<Option<View>, ViewError>;
 
-/// Verrous de lecture par dépôt gardés au plus.
+/// Maximum per-repository loading locks retained.
 pub const LOADING_LOCKS_KEPT: usize = 1024;
 
-/// État des droits mémorisé (`None` : fichiers invalides).
+/// Cached permission state (`None`: invalid files).
 type StateEntry = Option<Arc<Acl>>;
 
 pub struct AclStore<P> {
     source: P,
-    /// Règles par (dépôt, commit H) (valides ou invalides ; jamais les erreurs de lecture).
+    /// Rules by `(repo, commit H)` (valid or invalid; never transient read errors).
     by_head: Mutex<Bounded<(RepoKey, String), Rules>>,
-    /// Règles déjà lues par (dépôt, arbre de la vue des droits) : un commit qui ne touche pas aux
-    /// droits ne relit pas les fichiers.
+    /// Already-parsed rules by `(repo, rights-view tree)`: commits not touching permissions
+    /// avoid re-parsing.
     by_tree: Mutex<Bounded<(RepoKey, String), Rules>>,
-    /// Une seule lecture de règles à la fois par dépôt (dépôt local partagé).
+    /// Single concurrent rules load per repository (shared local repo).
     loading: Mutex<Bounded<RepoKey, Arc<tokio::sync::Mutex<()>>>>,
-    /// Vue par (dépôt, tête, identité) ; jamais les erreurs de lecture.
+    /// View by `(repo, head, identity)`; never transient read errors.
     views: Mutex<Bounded<(RepoKey, String, String), ViewResult>>,
-    /// Historique des états des droits par (dépôt, tête).
+    /// History of permission states by `(repo, head)`.
     histories: Mutex<Bounded<(RepoKey, String), Arc<RightsHistory>>>,
-    /// État des droits par (dépôt, commit de la vue des droits) (`None` : invalide).
+    /// Permission state by `(repo, rights-view commit)` (`None`: invalid).
     states: Mutex<Bounded<(RepoKey, String), StateEntry>>,
-    /// Partie linéaire de `main` par (dépôt, tête).
+    /// Linear suffix of `main` by `(repo, head)`.
     chains: Mutex<Bounded<(RepoKey, String), Arc<Chain>>>,
-    /// Limites de lecture (constantes du module ; abaissées par les tests).
+    /// Read limits (module defaults; lowered by tests).
     pub limits: Limits,
 }
 
@@ -263,11 +259,11 @@ pub struct Limits {
     pub rights_log: usize,
     pub chain_page: usize,
     pub chain_walk: usize,
-    /// Attente maximale du verrou de lecture des règles (SEC-05) : au-delà, 503.
+    /// Maximum wait for the rules loading lock (SEC-05): past this, 503.
     pub loading_wait: std::time::Duration,
 }
 
-/// Attente maximale par défaut du verrou de lecture : une commande git plus une marge.
+/// Default max wait on the loading lock: one git command plus margin.
 pub const LOADING_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
 
 impl<P: PolicyStore> AclStore<P> {
@@ -294,12 +290,12 @@ impl<P: PolicyStore> AclStore<P> {
         }
     }
 
-    /// La source des règles (module `policy-*`).
+    /// The rules source (`policy-*` module).
     pub fn source(&self) -> &P {
         &self.source
     }
 
-    /// Verrou de lecture du dépôt, attendu au plus `loading_wait` (jamais une attente sans fin).
+    /// Repository loading lock, waited for at most `loading_wait` (never unbounded).
     async fn lock_loading(
         &self,
         key: &RepoKey,
@@ -317,15 +313,15 @@ impl<P: PolicyStore> AclStore<P> {
         };
         tokio::time::timeout(self.limits.loading_wait, lock.lock_owned())
             .await
-            .map_err(|_| RulesError::Unavailable("lecture des règles trop longue".into()))
+            .map_err(|_| RulesError::Unavailable("rules loading timed out".into()))
     }
 
-    /// Tête actuelle, lue par josh à chaque appel.
+    /// Current branch tip, read through josh on every call.
     pub async fn head(&self, s: &RepoSession) -> Result<String, RulesError> {
         self.source.head(s).await.map_err(source_error)
     }
 
-    /// Règles au commit `head`.
+    /// Rules at commit `head`.
     pub async fn rules_at(&self, s: &RepoSession, head: &str) -> Rules {
         let repo = s.cache_key();
         let hkey = (repo.clone(), head.to_string());
@@ -356,7 +352,7 @@ impl<P: PolicyStore> AclStore<P> {
                 let parsed = Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str())));
                 let r = match parsed {
                     Ok(acl) => {
-                        tracing::info!(tenant = %s.tenant.id, %head, %tree, files = files.len(), "règles chargées");
+                        tracing::info!(tenant = %s.tenant.id, %head, %tree, files = files.len(), "rules loaded");
                         Ok(Arc::new(acl))
                     }
                     Err(e) => Err(RulesError::Invalid {
@@ -369,7 +365,7 @@ impl<P: PolicyStore> AclStore<P> {
             }
         };
         if let Err(e) = &rules {
-            tracing::error!(tenant = %s.tenant.id, "{e} ; service refusé (503) tant que la tête porte ces règles");
+            tracing::error!(tenant = %s.tenant.id, "{e}; service refused (503) while head carries these rules");
         }
         self.by_head.lock().unwrap().insert(hkey, rules.clone());
         rules
@@ -377,7 +373,7 @@ impl<P: PolicyStore> AclStore<P> {
 }
 
 impl<P: PolicyStore> AclStore<P> {
-    /// Vue de `user` au commit `head` : filtre par périodes, ou `None` si rien n'est visible.
+    /// View of `user` at commit `head`: per-period filter, or `None` if nothing is visible.
     pub async fn view_at(
         &self,
         s: &RepoSession,
@@ -415,7 +411,7 @@ impl<P: PolicyStore> AclStore<P> {
         let view = history.view(user).map_err(ViewError::Period)?;
         if let Some(v) = &view {
             if !v.bounds.is_empty() {
-                // Bornes possibles : commits des états des droits et commits de déplacement.
+                // Possible boundaries: permission-state commits and move commits.
                 let rights: HashSet<String> = history
                     .states
                     .iter()
@@ -436,7 +432,7 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(view)
     }
 
-    /// Historique des états des droits de `main` jusqu'à `head` (dont l'état est `acl`).
+    /// History of permission states on `main` up to `head` (whose state is `acl`).
     async fn history_at(
         &self,
         s: &RepoSession,
@@ -460,18 +456,18 @@ impl<P: PolicyStore> AclStore<P> {
             tracing::error!(
                 %head,
                 limit = self.limits.rights_log,
-                "historique des droits tronqué : rien n'est visible avant le plus ancien état lu"
+                "rights history truncated: nothing is visible before the oldest read state"
             );
         }
         let history = if log.is_empty() {
-            // Aucun fichier de droits dans l'historique : un seul état, celui de la tête.
+            // No permission files in history: single state, that of the tip.
             RightsHistory::single(head, acl)
         } else {
             let _guard = self.lock_loading(&repo).await?;
             let mut states = Vec::with_capacity(log.len());
             for (i, e) in log.iter().enumerate() {
                 let state = if i == 0 {
-                    // Le plus récent état de la vue des droits est celui de la tête.
+                    // The most recent state of the rights view is the tip's state.
                     Some(acl.clone())
                 } else {
                     self.state_of(s, &e.filtered).await.map_err(unavailable)?
@@ -495,10 +491,10 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(history)
     }
 
-    /// Renommages exacts de `main` depuis le premier état lu jusqu'à `head`, du plus ancien au
-    /// plus récent, chacun avec l'indice de l'état des droits en vigueur. Le parcours s'arrête au
-    /// commit du premier état, au premier commit de `main` ou à une fusion (au-delà, aucune
-    /// borne n'est possible : `chain_at`). Trop long : 503, jamais une vue plus large.
+    /// Exact renames on `main` from the first read state up to `head`, oldest to newest,
+    /// each tagged with the index of the effective permission state. Walking stops at the
+    /// first state's commit, the root commit of `main`, or a merge (past a merge, no boundary
+    /// is allowed: `chain_at`). Too long: 503, never a wider view.
     async fn moves_at(
         &self,
         s: &RepoSession,
@@ -523,20 +519,20 @@ impl<P: PolicyStore> AclStore<P> {
             }
             if page[0].commit != cur {
                 return Err(RulesError::Unavailable(format!(
-                    "historique de main incohérent à {cur}"
+                    "inconsistent main history at {cur}"
                 )));
             }
             let mut next = None;
             for (i, c) in page.iter().enumerate() {
                 if i > 0 && Some(&c.commit) != page[i - 1].parents.first() {
                     return Err(RulesError::Unavailable(format!(
-                        "historique de main incohérent après {}",
+                        "inconsistent main history after {}",
                         page[i - 1].commit
                     )));
                 }
                 if c.parents.len() > 1 {
                     if !c.renames.is_empty() || idx > 0 {
-                        tracing::warn!(commit = %c.commit, "fusion sur main : déplacements antérieurs ignorés");
+                        tracing::warn!(commit = %c.commit, "merge on main: earlier moves ignored");
                     }
                     break 'walk;
                 }
@@ -560,7 +556,7 @@ impl<P: PolicyStore> AclStore<P> {
                 }
                 if walked >= self.limits.chain_walk {
                     return Err(RulesError::Unavailable(format!(
-                        "recherche des déplacements interrompue après {walked} commits"
+                        "move scan aborted after {walked} commits"
                     )));
                 }
                 next = Some(c.parents[0].clone());
@@ -574,7 +570,7 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(moves)
     }
 
-    /// Fichiers de droits au commit `head` : chemin → texte.
+    /// Permission files at commit `head`: path → text.
     pub async fn rights_files_at(
         &self,
         s: &RepoSession,
@@ -589,7 +585,7 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(files.into_iter().collect())
     }
 
-    /// Tous les fichiers de `main` au commit `head`.
+    /// All files on `main` at commit `head`.
     pub async fn all_paths_at(
         &self,
         s: &RepoSession,
@@ -601,7 +597,7 @@ impl<P: PolicyStore> AclStore<P> {
             .map_err(source_error)
     }
 
-    /// État des droits d'un commit de la vue des droits (`None` : fichiers invalides).
+    /// Permission state for a rights-view commit (`None`: invalid files).
     async fn state_of(&self, s: &RepoSession, filtered: &str) -> Result<Option<Arc<Acl>>> {
         let repo = s.cache_key();
         let skey = (repo.clone(), filtered.to_string());
@@ -616,7 +612,7 @@ impl<P: PolicyStore> AclStore<P> {
             None => match Acl::from_files(files.iter().map(|(p, t)| (p.as_str(), t.as_str()))) {
                 Ok(acl) => Some(Arc::new(acl)),
                 Err(e) => {
-                    tracing::warn!(%filtered, "état des droits invalide dans l'historique (règle D12) : {e}");
+                    tracing::warn!(%filtered, "invalid permission state in history (rule D12): {e}");
                     None
                 }
             },
@@ -625,8 +621,8 @@ impl<P: PolicyStore> AclStore<P> {
         Ok(state)
     }
 
-    /// Commits de droits atteints depuis `head` par le premier parent sans traverser de fusion.
-    /// Réutilise la partie déjà vérifiée pour une tête antérieure.
+    /// Rights commits reached from `head` along first parents without crossing a merge.
+    /// Reuses the segment already verified for an earlier head.
     async fn chain_at(
         &self,
         s: &RepoSession,
@@ -654,14 +650,14 @@ impl<P: PolicyStore> AclStore<P> {
                 .map_err(unavailable)?;
             if page.first().map(|(c, _)| c.as_str()) != Some(cur.as_str()) {
                 return Err(RulesError::Unavailable(format!(
-                    "historique de main incohérent à {cur}"
+                    "inconsistent main history at {cur}"
                 )));
             }
             let mut next = None;
             for (i, (commit, parents)) in page.iter().enumerate() {
                 if i > 0 && Some(commit) != page[i - 1].1.first() {
                     return Err(RulesError::Unavailable(format!(
-                        "historique de main incohérent après {}",
+                        "inconsistent main history after {}",
                         page[i - 1].0
                     )));
                 }
@@ -684,14 +680,14 @@ impl<P: PolicyStore> AclStore<P> {
                     break 'walk;
                 }
                 if walked >= self.limits.chain_walk {
-                    tracing::error!(%head, limit = self.limits.chain_walk, "parcours de main interrompu");
+                    tracing::error!(%head, limit = self.limits.chain_walk, "main history walk aborted");
                     break 'walk;
                 }
                 next = Some(parents[0].clone());
             }
             match next {
                 Some(n) if page.len() >= self.limits.chain_page => cur = n,
-                // Page incomplète sans racine ni fusion : josh n'a rien rendu de plus.
+                // Incomplete page without root or merge: josh returned nothing further.
                 _ => break,
             }
         }
@@ -704,7 +700,7 @@ impl<P: PolicyStore> AclStore<P> {
     }
 }
 
-/// Identifiant de commit complet (40 caractères hexadécimaux minuscules).
+/// Full commit ID (40 lowercase hexadecimal characters).
 pub fn is_commit_id(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -721,7 +717,7 @@ mod tests {
     const H3: &str = "3333333333333333333333333333333333333333";
     const H4: &str = "4444444444444444444444444444444444444444";
 
-    const ADMINS: &str = "version: 1\nadmins:\n  - etienne\n";
+    const USERS: &str = "version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@acme.test\n  alice:\n    email: alice@acme.test\n  bob:\n    email: bob@acme.test\n  claire:\n    email: claire@acme.test\n";
     const RH: &str = "version: 1\nmembers:\n  - claire\n";
     const ROOT_OPEN: &str = "version: 2\ngrants:\n  \"@rh\": read\n";
     const RH_OPEN: &str = "version: 2\ngrants:\n  \"@rh\": write\n";
@@ -746,7 +742,7 @@ mod tests {
         session("default")
     }
 
-    /// Fausse source : une table commit → fichiers de droits, et une tête déplaçable.
+    /// Fake source: a map of commit → permission files, and a movable head.
     struct Fake {
         head: Mutex<String>,
         commits: HashMap<&'static str, (&'static str, Files)>,
@@ -756,7 +752,7 @@ mod tests {
 
     fn files(rh: &str) -> Vec<(String, String)> {
         vec![
-            (".org/admins.yaml".into(), ADMINS.into()),
+            (".org/users.yaml".into(), USERS.into()),
             (".org/groups/rh.yaml".into(), RH.into()),
             (".permissions".into(), ROOT_OPEN.into()),
             ("rh/.permissions".into(), rh.into()),
@@ -766,9 +762,9 @@ mod tests {
     fn fake() -> Fake {
         let mut commits = HashMap::new();
         commits.insert(H1, ("t-open", files(RH_OPEN)));
-        // H2 : même arbre de droits que H1 (commit qui ne touche pas aux droits).
+        // H2: same rights tree as H1 (commit that does not touch permissions).
         commits.insert(H2, ("t-open", files(RH_OPEN)));
-        // H3 : un fichier de droits invalide, et rh/ fermé dans le même commit.
+        // H3: an invalid permission file, with rh/ closed in the same commit.
         let mut bad = files(RH_CLOSED);
         bad.push(("dev/.permissions".into(), INVALID.into()));
         commits.insert(H3, ("t-bad", bad));
@@ -791,10 +787,10 @@ mod tests {
             head: &str,
         ) -> Result<(String, Vec<(String, String)>)> {
             if *self.fail.lock().unwrap() {
-                bail!("josh injoignable");
+                bail!("josh unreachable");
             }
             self.reads.fetch_add(1, Ordering::SeqCst);
-            let (tree, files) = self.commits.get(head).context("commit inconnu")?;
+            let (tree, files) = self.commits.get(head).context("unknown commit")?;
             Ok((tree.to_string(), files.clone()))
         }
     }
@@ -810,11 +806,11 @@ mod tests {
         let b = store.rules_at(&sess(), H1).await.unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 1);
-        // Même arbre de droits à H2 : une lecture de josh, mais les mêmes règles.
+        // Same rights tree at H2: one josh read, but the same rules instance.
         let c = store.rules_at(&sess(), H2).await.unwrap();
         assert!(Arc::ptr_eq(&a, &c));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 2);
-        // Pas de durée de vie : H1 reste servi depuis la mémoire, même après d'autres commits.
+        // No TTL: H1 stays cached even after other commits.
         store.rules_at(&sess(), H4).await.unwrap();
         store.rules_at(&sess(), H1).await.unwrap();
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 3);
@@ -824,9 +820,9 @@ mod tests {
     async fn rules_follow_the_commit_not_the_clock() {
         let store = AclStore::with_source(fake());
         assert!(sees_rh(&store.rules_at(&sess(), H1).await.unwrap()));
-        // La restriction du commit H4 s'applique dès le premier appel pour H4.
+        // The restriction in commit H4 applies on the very first call for H4.
         assert!(!sees_rh(&store.rules_at(&sess(), H4).await.unwrap()));
-        // Et H1 garde ses propres règles.
+        // And H1 keeps its own rules.
         assert!(sees_rh(&store.rules_at(&sess(), H1).await.unwrap()));
     }
 
@@ -841,22 +837,22 @@ mod tests {
                 assert_eq!(head, H3);
                 assert!(reason.contains("dev/.permissions"), "{reason}");
             }
-            other => panic!("attendu Invalid, obtenu {other:?}"),
+            other => panic!("expected Invalid, got {other:?}"),
         }
-        // Mémorisé : pas de nouvelle lecture, toujours refusé.
+        // Cached: no new read, still refused.
         let reads = store.source().reads.load(Ordering::SeqCst);
         assert!(matches!(
             store.rules_at(&sess(), H3).await,
             Err(RulesError::Invalid { .. })
         ));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), reads);
-        // Commit qui répare : le service reprend seul, avec la restriction.
+        // Repairing commit: service recovers automatically with the restriction.
         *store.source().head.lock().unwrap() = H4.into();
         let head = store.head(&sess()).await.unwrap();
         assert!(!sees_rh(&store.rules_at(&sess(), &head).await.unwrap()));
     }
 
-    /// Source lente : une seconde requête n'attend jamais sans fin le verrou de lecture (SEC-05).
+    /// Slow source: a second request never waits indefinitely for the loading lock (SEC-05).
     struct Slow;
     impl PolicyStore for Slow {
         async fn head(&self, _s: &RepoSession) -> Result<String> {
@@ -868,7 +864,7 @@ mod tests {
             _head: &str,
         ) -> Result<(String, Vec<(String, String)>)> {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            bail!("trop lent")
+            bail!("too slow")
         }
     }
 
@@ -912,10 +908,10 @@ mod tests {
         assert_eq!(b.get(&"c"), Some(4));
     }
 
-    // ---- Historique des droits, coupure dans le temps et linéarité.
+    // ---- Rights history, history cutoff, and linearity.
 
-    /// Fausse source avec historique : `main` est une table commit → parents ; chaque commit
-    /// porte un état des droits ; la vue des droits ne garde que les commits qui le changent.
+    /// Fake source with history: `main` is a commit → parents map; each commit carries a
+    /// permission state; the rights view keeps only commits that change it.
     struct Hist {
         parents: HashMap<String, Vec<String>>,
         rights: HashMap<String, Files>,
@@ -929,7 +925,7 @@ mod tests {
     fn cid(n: u32) -> String {
         format!("{n:040x}")
     }
-    /// Identifiant de la vue des droits d'un commit d'origine.
+    /// Rights-view commit ID for an original commit.
     fn fid(c: &str) -> String {
         format!("f{}", &c[1..])
     }
@@ -941,7 +937,7 @@ mod tests {
 
     fn rights(direction: &str) -> Files {
         vec![
-            (".org/admins.yaml".into(), ADMINS.into()),
+            (".org/users.yaml".into(), USERS.into()),
             (
                 ".org/groups/rh.yaml".into(),
                 "version: 1\nmembers:\n  - alice\n  - bob\n  - claire\n".into(),
@@ -952,7 +948,7 @@ mod tests {
     }
 
     impl Hist {
-        /// `main` linéaire : commits 1..=n, état des droits donné par `state(i)`.
+        /// Linear `main`: commits 1..=n, permission state given by `state(i)`.
         fn linear(n: u32, state: impl Fn(u32) -> &'static str) -> Hist {
             let mut parents = HashMap::new();
             let mut rights = HashMap::new();
@@ -987,7 +983,7 @@ mod tests {
             Ok(self.head.lock().unwrap().clone())
         }
         async fn rules_files(&self, _s: &RepoSession, head: &str) -> Result<(String, Files)> {
-            let f = self.rights.get(head).context("commit inconnu")?;
+            let f = self.rights.get(head).context("unknown commit")?;
             Ok((format!("tree-{}", f[3].1.len()), f.clone()))
         }
         async fn rights_log(
@@ -997,10 +993,10 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<RightsLogEntry>> {
             if *self.fail_log.lock().unwrap() {
-                bail!("josh : oid not found after fetch");
+                bail!("josh: oid not found after fetch");
             }
             self.logs.fetch_add(1, Ordering::SeqCst);
-            // Commits dont l'état diffère de celui du premier parent (ou premier commit).
+            // Commits whose state differs from their first parent (or root commit).
             let mut log = vec![];
             for (c, p) in self.first_parent(head) {
                 let changed = p.first().is_none_or(|q| self.rights[q] != self.rights[&c]);
@@ -1030,7 +1026,7 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<(String, Vec<String>)>> {
             if *self.fail_walk.lock().unwrap() {
-                bail!("josh injoignable");
+                bail!("josh unreachable");
             }
             let mut h = self.first_parent(from);
             h.truncate(limit);
@@ -1045,7 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn grant_cuts_history_and_others_keep_their_filter() {
-        // Octroi à claire au commit 3 de 5.
+        // Grant to claire at commit 3 of 5.
         let store =
             AclStore::with_source(Hist::linear(
                 5,
@@ -1061,7 +1057,7 @@ mod tests {
             v.filter,
             rev(&format!("<{}:exclude[::rh/direction],_:nop", cid(3)))
         );
-        // bob : aucun changement, filtre simple d'aujourd'hui, sans parcours de main.
+        // bob: no change, simple filter, without walking main.
         let b = store
             .view_at(&sess(), &cid(5), "bob")
             .await
@@ -1073,7 +1069,7 @@ mod tests {
 
     #[tokio::test]
     async fn views_are_stable_when_someone_else_changes() {
-        // bob reçoit rh/direction/ au commit 2 ; claire au commit 4.
+        // bob receives rh/direction/ at commit 2; claire at commit 4.
         let src = Hist::linear(5, |i| {
             match i {
             1 => DIR_CLOSED,
@@ -1094,7 +1090,7 @@ mod tests {
             .unwrap();
         assert_eq!(at3, at5);
         assert_eq!(at5.bounds, vec![cid(2)]);
-        // alice ne lit pas rh/direction/ : même filtre simple avant et après.
+        // alice does not read rh/direction/: same simple filter before and after.
         let a3 = store
             .view_at(&sess(), &cid(3), "alice")
             .await
@@ -1128,7 +1124,7 @@ mod tests {
 
     #[tokio::test]
     async fn linearity_is_checked_incrementally() {
-        // main : 1..=40, octroi à claire au commit 2, puis 38 commits sans changement de droits.
+        // main: 1..=40, grant to claire at commit 2, then 38 commits with no rights change.
         let mut src = Hist::linear(40, |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE });
         src.head = Mutex::new(cid(30));
         let mut store = AclStore::with_source(src);
@@ -1138,10 +1134,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Parcours de 30 jusqu'à 2 (pages de 4, chevauchement d'un commit par page).
+        // Walk from 30 down to 2 (pages of 4, 1-commit overlap per page).
         let first = store.source().walked.load(Ordering::SeqCst);
         assert!((29..=40).contains(&first), "{first}");
-        // Nouvelle tête 40 : seuls les 10 nouveaux commits sont parcourus, 30 est déjà vérifié.
+        // New head 40: only the 10 new commits are walked, 30 is already verified.
         store
             .view_at(&sess(), &cid(40), "claire")
             .await
@@ -1151,8 +1147,8 @@ mod tests {
         assert!(second <= 12, "{second}");
     }
 
-    /// Ajoute une branche fusionnée : le commit `m` devient une fusion de `m-1` et d'un commit
-    /// de branche `b` (créé sur `from`).
+    /// Adds a merged branch: commit `m` becomes a merge of `m-1` and a branch commit `b`
+    /// (forked from `from`).
     fn merge_at(src: &mut Hist, m: u32, from: u32) {
         let b = cid(1000 + m);
         src.parents.insert(b.clone(), vec![cid(from)]);
@@ -1162,7 +1158,7 @@ mod tests {
 
     #[tokio::test]
     async fn merge_after_the_oldest_bound_is_refused() {
-        // Octroi au commit 3, fusion au commit 5 d'une branche partie du commit 2.
+        // Grant at commit 3, merge at commit 5 of a branch forked from commit 2.
         let mut src = Hist::linear(6, |i| if i < 3 { DIR_CLOSED } else { DIR_CLAIRE });
         merge_at(&mut src, 5, 2);
         let store = AclStore::with_source(src);
@@ -1170,7 +1166,7 @@ mod tests {
             store.view_at(&sess(), &cid(6), "claire").await,
             Err(ViewError::NonLinear { periods: 2 })
         ));
-        // bob, sans borne : servi normalement.
+        // bob, without boundary: served normally.
         assert!(store
             .view_at(&sess(), &cid(6), "bob")
             .await
@@ -1180,7 +1176,7 @@ mod tests {
 
     #[tokio::test]
     async fn merge_before_or_at_the_oldest_bound_is_accepted() {
-        // Fusion au commit 3, octroi au commit 4 : fusion antérieure à la borne.
+        // Merge at commit 3, grant at commit 4: merge is before the boundary.
         let mut src = Hist::linear(6, |i| if i < 4 { DIR_CLOSED } else { DIR_CLAIRE });
         merge_at(&mut src, 3, 1);
         let store = AclStore::with_source(src);
@@ -1193,7 +1189,7 @@ mod tests {
                 .bounds,
             vec![cid(4)]
         );
-        // Fusion qui est elle-même le commit d'octroi : ses ancêtres sont tous avant la borne.
+        // Merge that is itself the grant commit: all its ancestors precede the boundary.
         let mut src = Hist::linear(6, |i| if i < 4 { DIR_CLOSED } else { DIR_CLAIRE });
         merge_at(&mut src, 4, 1);
         let store = AclStore::with_source(src);
@@ -1202,7 +1198,7 @@ mod tests {
 
     #[tokio::test]
     async fn bound_out_of_reach_is_refused() {
-        // Parcours plafonné à 3 commits : la borne (commit 2) n'est pas atteinte depuis 8.
+        // Walk capped at 3 commits: boundary (commit 2) is not reached from 8.
         let mut store =
             AclStore::with_source(Hist::linear(
                 8,
@@ -1217,13 +1213,13 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_rights_history_gives_a_narrower_view() {
-        // Quatre changements de droits, lecture limitée aux deux plus récents.
+        // Four rights changes, log limited to the two most recent.
         let mut store = AclStore::with_source(Hist::linear(4, |i| match i {
             1 | 3 => DIR_CLOSED,
             _ => DIR_CLAIRE,
         }));
         store.limits.rights_log = 2;
-        // alice : rien d'antérieur au plus ancien état lu (commit 3).
+        // alice: nothing before the oldest read state (commit 3).
         let a = store
             .view_at(&sess(), &cid(4), "alice")
             .await
@@ -1234,7 +1230,7 @@ mod tests {
             a.filter,
             rev(&format!("<{}:empty,_:exclude[::rh/direction]", cid(3)))
         );
-        // claire : octroi au commit 4, après le plus ancien état lu.
+        // claire: grant at commit 4, after the oldest read state.
         let c = store
             .view_at(&sess(), &cid(4), "claire")
             .await
@@ -1250,7 +1246,7 @@ mod tests {
                 3,
                 |i| if i < 2 { DIR_CLOSED } else { DIR_CLAIRE },
             ));
-        // Interface de requêtes en échec (par exemple commit que josh n'a pas encore vu).
+        // GraphQL query failure (e.g., commit josh has not seen yet).
         *store.source().fail_log.lock().unwrap() = true;
         for u in ["claire", "bob"] {
             assert!(matches!(
@@ -1259,7 +1255,7 @@ mod tests {
             ));
         }
         *store.source().fail_log.lock().unwrap() = false;
-        // Parcours de main en échec : seule l'identité qui a une borne est refusée.
+        // Walk of main fails: only the identity with a boundary is refused.
         *store.source().fail_walk.lock().unwrap() = true;
         assert!(store
             .view_at(&sess(), &cid(3), "bob")
@@ -1285,7 +1281,7 @@ mod tests {
     #[test]
     fn renames_pair_same_content_same_name_first() {
         let s = |p: &str, h: &str| (p.to_string(), h.to_string());
-        // Même contenu : d'abord le même nom de fichier, puis l'ordre des noms.
+        // Same content: identical filename first, then path order.
         let deleted = vec![s("a/x.md", "h1"), s("a/y.md", "h1"), s("a/z.md", "h2")];
         let added = vec![s("b/y.md", "h1"), s("b/w.md", "h1"), s("b/z.md", "h3")];
         assert_eq!(
@@ -1295,15 +1291,15 @@ mod tests {
                 ("a/y.md".to_string(), "b/y.md".to_string()),
             ]
         );
-        // Plus de suppressions que d'ajouts : les suppressions sans contrepartie restent seules.
+        // More deletions than additions: unmatched deletions are left unpaired.
         assert_eq!(
             pair_renames(&[s("a", "h"), s("b", "h")], &[s("c", "h")]),
             vec![("a".to_string(), "c".to_string())]
         );
-        assert!(pair_renames(&[s("a", "h")], &[s("b", "autre")]).is_empty());
+        assert!(pair_renames(&[s("a", "h")], &[s("b", "other")]).is_empty());
     }
 
-    /// Source dont les fichiers dépendent de l'espace de travail de la session.
+    /// Source whose files depend on the session's workspace.
     struct PerTenant {
         reads: AtomicUsize,
     }
@@ -1313,13 +1309,13 @@ mod tests {
         }
         async fn rules_files(&self, s: &RepoSession, _head: &str) -> Result<(String, Files)> {
             self.reads.fetch_add(1, Ordering::SeqCst);
-            // Même arbre pour les deux espaces : seule la clé de dépôt les sépare.
+            // Same tree for both workspaces: only the repo key separates them.
             let rh = if s.tenant.id == "a" {
                 RH_OPEN
             } else {
                 RH_CLOSED
             };
-            Ok(("meme-arbre".into(), files(rh)))
+            Ok(("same-tree".into(), files(rh)))
         }
     }
 
@@ -1335,17 +1331,17 @@ mod tests {
         assert!(!sees_rh(&rb));
         assert!(!Arc::ptr_eq(&ra, &rb));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 2);
-        // Chaque espace relit sa propre entrée en mémoire.
+        // Each workspace reads back its own cached entry.
         assert!(Arc::ptr_eq(&ra, &store.rules_at(&a, H1).await.unwrap()));
         assert!(Arc::ptr_eq(&rb, &store.rules_at(&b, H1).await.unwrap()));
         assert_eq!(store.source().reads.load(Ordering::SeqCst), 2);
-        // Vues distinctes aussi.
+        // Distinct views as well.
         assert!(store.view_at(&a, H1, "claire").await.unwrap().is_some());
         let vb = store.view_at(&b, H1, "claire").await.unwrap().unwrap();
         assert!(vb.filter.contains("exclude"), "{}", vb.filter);
     }
 
-    /// Un dépôt lent ne bloque pas la lecture des règles d'un autre dépôt.
+    /// A slow repository does not block reading rules for another repository.
     struct SlowFor(&'static str);
     impl PolicyStore for SlowFor {
         async fn head(&self, _s: &RepoSession) -> Result<String> {
@@ -1361,12 +1357,12 @@ mod tests {
 
     #[tokio::test]
     async fn slow_repository_does_not_block_others() {
-        let store = Arc::new(AclStore::new(SlowFor("lent")));
+        let store = Arc::new(AclStore::new(SlowFor("slow")));
         let s1 = store.clone();
-        let first = tokio::spawn(async move { s1.rules_at(&session("lent"), H1).await });
+        let first = tokio::spawn(async move { s1.rules_at(&session("slow"), H1).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let t = std::time::Instant::now();
-        assert!(store.rules_at(&session("vif"), H1).await.is_ok());
+        assert!(store.rules_at(&session("fast"), H1).await.is_ok());
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         first.abort();
     }

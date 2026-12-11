@@ -1,14 +1,14 @@
-//! `gfct auth git-credential get|store|erase` : assistant d'identifiants appelé par git.
+//! `gfct auth git-credential get|store|erase`: credential helper invoked by git.
 //!
-//! - `get` : rend le jeton d'identité seulement si protocole, hôte et port sont exactement
-//!   ceux d'une passerelle enregistrée ; le renouvelle s'il expire dans moins de 2 min.
-//! - `erase` (git l'appelle après un 401) : efface le jeton d'identité présenté. Git ne
-//!   l'appelle pas sur un 503 : le jeton est alors gardé.
-//! - `store` : rien à faire, le jeton est déjà enregistré.
+//! - `get`: returns the identity token only when protocol, host, and port exactly match a
+//!   stored gateway; refreshes it if it expires within 2 minutes.
+//! - `erase` (called by git after HTTP 401): clears the rejected identity token. Git does not
+//!   call it on 503, so the token is preserved across outages.
+//! - `store`: no-op, the token is already persisted.
 //!
-//! Lecture, renouvellement et écriture se font sous le verrou exclusif de `hosts.json`.
-//! Une valeur contenant un saut de ligne, un retour chariot ou un octet nul n'est jamais
-//! écrite vers git (elle permettrait d'injecter un autre champ du protocole).
+//! Load, refresh, and save run under the exclusive `hosts.json.lock` file lock.
+//! Any value containing a newline, carriage return, or NUL byte is rejected before writing
+//! to git (preventing protocol field injection).
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -18,7 +18,7 @@ use anyhow::{bail, Result};
 use crate::login::{decode_claims, now, refresh};
 use crate::store::Store;
 
-/// Marge avant expiration en deçà de laquelle on renouvelle.
+/// Refresh threshold in seconds before token expiry.
 const REFRESH_MARGIN: i64 = 120;
 
 fn read_request(input: impl BufRead) -> HashMap<String, String> {
@@ -33,7 +33,7 @@ fn read_request(input: impl BufRead) -> HashMap<String, String> {
         .collect()
 }
 
-/// Origine demandée par git : `protocole://hôte[:port]` (git met le port dans `host`).
+/// Origin requested by git: `scheme://host[:port]` (git includes port in `host`).
 fn requested_origin(req: &HashMap<String, String>) -> Option<String> {
     let protocol = req.get("protocol")?;
     let host = req.get("host")?.to_lowercase();
@@ -55,10 +55,10 @@ pub fn run(operation: &str) -> Result<()> {
     }
 }
 
-/// Refuse une valeur qui casserait le protocole ligne à ligne de git.
+/// Rejects any value that would corrupt git's line-based credential protocol.
 fn protocol_safe(field: &str, value: &str) -> Result<()> {
     if value.contains(['\n', '\r', '\0']) {
-        bail!("{field} contient un caractère interdit (saut de ligne ou octet nul) : refusé");
+        bail!("{field} contains a forbidden character (newline or NUL byte): refused");
     }
     Ok(())
 }
@@ -80,7 +80,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
         None => {
             if host.refresh_token.is_none() {
                 eprintln!(
-                    "gfct : session expirée pour {origin} ; lancez `gfct auth login --url {origin}`"
+                    "gfct: session expired for {origin}; run `gfct auth login --url {origin}`"
                 );
                 return Ok(());
             }
@@ -95,7 +95,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
                     id
                 }
                 Err(e) => {
-                    eprintln!("gfct : renouvellement impossible pour {origin} ({e:#}) ; lancez `gfct auth login --url {origin}`");
+                    eprintln!("gfct: token refresh failed for {origin} ({e:#}); run `gfct auth login --url {origin}`");
                     return Ok(());
                 }
             }
@@ -105,7 +105,7 @@ fn get(origin: &str, out: &mut impl Write) -> Result<()> {
     let username = host.email.as_deref().unwrap_or("gfct");
     protocol_safe("username", username)?;
     protocol_safe("password", &token)?;
-    // Une seule écriture : rien n'est émis si l'une des deux valeurs est refusée.
+    // Single write: nothing is emitted if either field is rejected.
     out.write_all(format!("username={username}\npassword={token}\n").as_bytes())?;
     Ok(())
 }
@@ -116,7 +116,7 @@ fn erase(origin: &str, password: Option<&str>) -> Result<()> {
     let Some(host) = st.hosts.get_mut(origin) else {
         return Ok(());
     };
-    // N'efface que le jeton refusé (un autre a pu le remplacer entre-temps).
+    // Only erase the rejected token (another process may have refreshed it in the meantime).
     if password.is_none() || host.id_token.as_deref() == password {
         host.id_token = None;
         st.save()?;
@@ -201,8 +201,8 @@ mod tests {
                 assert!(out.is_empty(), "{other}");
             }
 
-            // erase avec un autre jeton : rien n'est effacé ; avec le bon : effacé.
-            erase("https://git.acme.test", Some("autre")).unwrap();
+            // erase with another token: nothing cleared; with matching token: cleared.
+            erase("https://git.acme.test", Some("other")).unwrap();
             assert!(Store::load().unwrap().hosts["https://git.acme.test"]
                 .id_token
                 .is_some());
@@ -226,7 +226,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        // Émetteur et point de jeton sur la boucle locale (D9 : même machine, accepté).
+        // Issuer and token endpoint on loopback (D9: same origin, allowed).
         let issuer = format!("http://{addr}");
         let new_tok = jwt_iss(now() + 86_400, &issuer);
         let new_tok_srv = new_tok.clone();
@@ -276,13 +276,13 @@ mod tests {
             host.refresh_token = Some("rt-init".into());
             st.save().unwrap();
 
-            // Après un 401, git appelle erase : seul id_token est effacé, refresh_token survit.
+            // After 401, git calls erase: only id_token is cleared, refresh_token survives.
             erase("https://git.acme.test", Some(&old_tok)).unwrap();
             let after_erase = &Store::load().unwrap().hosts["https://git.acme.test"];
             assert!(after_erase.id_token.is_none());
             assert_eq!(after_erase.refresh_token.as_deref(), Some("rt-init"));
 
-            // L'appel get suivant renouvelle via refresh_token et persiste le nouveau jeton.
+            // Next get refreshes via refresh_token and persists the new token.
             let mut out = Vec::new();
             get("https://git.acme.test", &mut out).unwrap();
             let s = String::from_utf8(out).unwrap();
@@ -295,7 +295,7 @@ mod tests {
         srv.join().unwrap();
     }
 
-    /// D10 : une valeur contenant \n, \r ou \0 n'est jamais écrite vers git.
+    /// D10: any value containing \n, \r, or \0 is never written to git.
     #[test]
     fn d10_refuses_protocol_injection() {
         for bad_email in [

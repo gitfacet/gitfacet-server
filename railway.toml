@@ -1,13 +1,13 @@
-# Modèle Railway de gitfacet-server : Railway construit le Dockerfile de la racine de ce dépôt.
-# Réglages (identité, dépôt protégé, jeton) : variables du service, voir README.md.
+# Railway template for gitfacet-server: Railway builds the Dockerfile at the root of this repo.
+# Settings (identity, protected repository, token): service variables, see README.md.
 
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "Dockerfile"
 
 [deploy]
-# /ready répond 200 seulement quand la passerelle peut servir (josh-proxy vérifié durci,
-# clés de l'émetteur d'identité chargées) : Railway ne bascule le trafic qu'à ce moment-là.
+# /ready returns 200 only when the gateway can serve (hardened josh-proxy verified, identity
+# issuer keys loaded): Railway switches traffic only once ready.
 healthcheckPath = "/ready"
 healthcheckTimeout = 60
 restartPolicyType = "ON_FAILURE"

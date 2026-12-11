@@ -1,14 +1,14 @@
-//! Module `upstream-github` : jeton de service fixe, envoyé à GitHub en HTTP Basic.
+//! `upstream-github` module: static service token sent to GitHub via HTTP Basic.
 //!
-//! `GITACL_UPSTREAM_TOKEN` (repli `GITHUB_TOKEN`), utilisateur `GITACL_UPSTREAM_USER`
-//! (défaut `x-access-token`, convention des jetons d'application GitHub). Sans jeton : aucun
-//! en-tête (dépôt public). La valeur n'est jamais écrite au journal.
+//! `GITACL_UPSTREAM_TOKEN` (fallback `GITHUB_TOKEN`), user `GITACL_UPSTREAM_USER`
+//! (default `x-access-token`, GitHub App token convention). Without a token: no header
+//! (public repository). The value is never logged.
 
 use anyhow::Result;
 use base64::Engine;
 use gitacl_core::{TenantContext, UpstreamAccess, UpstreamBackend};
 
-/// Utilisateur HTTP Basic par défaut des jetons GitHub.
+/// Default HTTP Basic username for GitHub tokens.
 pub const DEFAULT_USER: &str = "x-access-token";
 
 #[derive(Clone)]
@@ -19,7 +19,7 @@ pub struct GithubToken {
 impl std::fmt::Debug for GithubToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = if self.authorization.is_some() {
-            "<présent>"
+            "<present>"
         } else {
             "<absent>"
         };

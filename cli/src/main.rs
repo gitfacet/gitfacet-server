@@ -1,9 +1,9 @@
-//! `gfct` : CLI GitFacet.
+//! `gfct`: GitFacet CLI.
 //!
-//! `gfct auth login --url <passerelle>` connecte la personne par OIDC (code d'autorisation +
-//! PKCE, retour sur 127.0.0.1), enregistre le jeton d'identité pour cette seule passerelle
-//! et déclare `gfct` comme assistant d'identifiants de git pour cette adresse, à la manière
-//! de `gh auth login`. `gfct auth git-credential` est appelée par git, jamais à la main.
+//! `gfct auth login --url <gateway>` authenticates via OIDC (authorization code + PKCE,
+//! loopback callback on 127.0.0.1), saves the identity token for that gateway origin only,
+//! and configures `gfct` as git's credential helper for that host (similar to `gh auth login`).
+//! `gfct auth git-credential` is invoked by git, not manually.
 
 mod credential;
 mod login;
@@ -22,7 +22,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Authentification auprès d'une passerelle GitFacet.
+    /// Authenticate with a GitFacet gateway.
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
@@ -31,12 +31,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AuthCommand {
-    /// Se connecter à une passerelle par OIDC et configurer git pour son adresse.
+    /// Log in to a gateway via OIDC and configure git for its origin.
     Login(login::LoginArgs),
-    /// Assistant d'identifiants de git (appelé par git : get, store, erase).
+    /// Git credential helper (invoked by git: get, store, erase).
     #[command(name = "git-credential", hide = true)]
     GitCredential {
-        /// Opération demandée par git.
+        /// Operation requested by git.
         operation: String,
     },
 }
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("gfct : {e:#}");
+            eprintln!("gfct: {e:#}");
             ExitCode::FAILURE
         }
     }

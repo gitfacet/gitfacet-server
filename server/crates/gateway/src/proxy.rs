@@ -1,6 +1,6 @@
-//! Chaîne de traitement HTTP (plan §2.4) et relais des lectures : routes fixes, chemin,
-//! identité, locataire, bail josh et durcissement, droits, puis annonce épinglée sur la tête H
-//! et demande d'objets au même H.
+//! HTTP request pipeline (plan §2.4) and read relay: fixed routes, path, identity,
+//! tenant, josh lease and hardening, permissions, then pinned advertisement at tip H and
+//! object request at that same H.
 
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
@@ -13,60 +13,60 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use base64::Engine;
 use gitacl_core::{
-    loggable, parse_git_path, Bounded, IdentityProvider, JoshError, JoshOp, JoshRuntime,
-    PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError, TenantResolver,
-    Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
+    loggable, parse_git_path, AuthenticatedIdentity, Bounded, IdentityProvider, JoshError, JoshOp,
+    JoshRuntime, PolicyStore, RepoKey, RepoSession, RequestTarget, RulesError, TenantError,
+    TenantResolver, Verdict, ViewError, JOSH_HARDENED, JOSH_UNKNOWN, JOSH_UNSAFE,
 };
 
 use crate::limits::{Limits, READY_TTL};
 use crate::pktline::{self, PktError, UploadRequest};
 use crate::Gateway;
 
-/// Durée pendant laquelle une annonce faite à une identité reste utilisable pour la demande
-/// d'objets qui la suit (un clone ou un fetch : quelques requêtes en quelques secondes).
-/// Ce n'est pas une durée de vie des règles : la demande est servie au commit annoncé,
-/// avec les règles de ce même commit.
+/// Duration during which an advertisement made to an identity remains usable for the
+/// following object request (a clone or fetch: a few requests over a few seconds).
+/// This is not a rule TTL: the request is served at the advertised commit with that same
+/// commit's rules.
 pub const ANNOUNCE_RETENTION: Duration = Duration::from_secs(300);
 const ANNOUNCES_KEPT: usize = 4096;
-/// Dépôts dont la dernière tête lue est gardée (mémoire de `/ready`).
+/// Repositories whose last seen tip is remembered (`/ready` cache invalidation).
 const HEADS_KEPT: usize = 1024;
-/// Taille maximale d'une demande d'objets (liste des `want` et `have`), décompressée.
+/// Maximum uncompressed size of an upload-pack request (`want` and `have` list).
 const MAX_REQUEST_BODY: usize = 32 << 20;
-/// Taille maximale d'une annonce de josh (deux références attendues).
+/// Maximum size of a josh advertisement (two refs expected).
 const MAX_ADVERTISEMENT: usize = 1 << 20;
-/// Attente maximale du corps d'une demande d'objets.
+/// Maximum wait while reading an upload-pack request body.
 const UPLOAD_BODY_WAIT: Duration = Duration::from_secs(30);
-/// Longueur maximale chemin + paramètres (T-DOS-11) : bien au-delà de toute adresse Git.
+/// Maximum path + query length (T-DOS-11): far above any real Git URL.
 const MAX_URI_LEN: usize = 8 * 1024;
 
-/// Réponse 404 d'un chemin invalide ou d'une route inconnue (avant toute identification).
-pub const NOT_FOUND: &str = "git-acl: introuvable";
-/// Réponse 404 d'un dépôt inconnu ou sans accès, identique dans tous les cas.
-pub const UNKNOWN_REPO: &str = "git-acl: dépôt introuvable ou accès refusé";
-/// Réponse 503 quand le résolveur de locataires ne répond pas.
-pub const TENANTS_UNAVAILABLE: &str = "git-acl: service indisponible";
+/// 404 response for an invalid path or unknown route (before authentication).
+pub const NOT_FOUND: &str = "git-acl: not found";
+/// 404 response for an unknown or unauthorized repository, identical in all cases.
+pub const UNKNOWN_REPO: &str = "git-acl: repository not found or access denied";
+/// 503 response when the tenant resolver is unreachable.
+pub const TENANTS_UNAVAILABLE: &str = "git-acl: service unavailable";
 
-/// Découverte pour la CLI (RFC 9728) : émetteur OIDC et client OAuth de `gfct auth login`.
+/// CLI discovery (RFC 9728): OIDC issuer and OAuth client for `gfct auth login`.
 pub const PROTECTED_RESOURCE_PATH: &str = "/.well-known/oauth-protected-resource";
 
-/// (dépôt, identité, identifiant annoncé).
+/// `(repo, identity, advertised commit SHA)`.
 type AnnounceKey = (RepoKey, String, String);
 
-/// La passerelle en service : les modules, plus l'état partagé par les requêtes.
+/// Running gateway: pluggable modules plus state shared across requests.
 pub struct App<T, I, P, J> {
     pub gw: Gateway<T, I, P, J>,
-    /// (dépôt, identité, identifiant annoncé sous `refs/heads/<branche>`) → (commit H, moment).
+    /// `(repo, identity, advertised SHA under refs/heads/<branch>)` → `(commit H, timestamp)`.
     announced: Mutex<Bounded<AnnounceKey, (String, Instant)>>,
-    /// Limites de ressources (pushs simultanés, débit, mémoire de `/ready`).
+    /// Resource limits (concurrent pushes, rate limit, `/ready` cache).
     pub limits: Limits,
-    /// Dernière tête lue par une requête, par dépôt : invalide la mémoire de `/ready`.
+    /// Last tip seen by a request, per repository: invalidates the `/ready` cache.
     last_head: Mutex<Bounded<RepoKey, String>>,
 }
 
-/// En-têtes du client transmis à Josh. Ni `Authorization`, ni `Git-Protocol` (josh est
-/// toujours interrogé en v0), ni `Content-Encoding` (la passerelle décode le corps).
+/// Client headers forwarded to Josh. Neither `Authorization`, `Git-Protocol` (josh is always
+/// queried in v0), nor `Content-Encoding` (the gateway decodes the body).
 const REQUEST_HEADERS: &[&str] = &["content-type", "accept", "accept-encoding", "user-agent"];
-/// En-têtes de Josh renvoyés au client pour une demande d'objets.
+/// Josh headers returned to the client for an upload-pack response.
 const RESPONSE_HEADERS: &[&str] = &["content-type", "content-encoding"];
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -82,9 +82,9 @@ pub enum Route {
     NotFound,
 }
 
-/// Route d'après la méthode, le suffixe validé par `parse_git_path` et le paramètre `service`.
+/// Route derived from HTTP method, validated suffix from `parse_git_path`, and `service` param.
 pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
-    // Un seul paramètre `service` : en double, la requête est ambiguë (T-URL-05).
+    // Exactly one `service` parameter: duplicates make the request ambiguous (T-URL-05).
     let mut services = query
         .into_iter()
         .flat_map(|q| q.split('&'))
@@ -102,7 +102,7 @@ pub fn route(method: &Method, suffix: &str, query: Option<&str>) -> Route {
     }
 }
 
-/// `(utilisateur, mot de passe)` de `Authorization: Basic`. Le jeton est le mot de passe.
+/// `(username, password)` from `Authorization: Basic`. The token is the password.
 pub fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, b64) = value.split_once(' ')?;
@@ -134,9 +134,9 @@ pub(crate) fn text(status: StatusCode, msg: &str) -> Response<Body> {
     )
 }
 
-/// 401 identique octet pour octet, en-tête absent ou jeton refusé.
+/// Byte-for-byte identical 401 whether the header is missing or the token was refused.
 fn unauthorized() -> Response<Body> {
-    let mut r = text(StatusCode::UNAUTHORIZED, "authentification requise");
+    let mut r = text(StatusCode::UNAUTHORIZED, "authentication required");
     r.headers_mut().insert(
         header::WWW_AUTHENTICATE,
         "Basic realm=\"git-acl\"".parse().unwrap(),
@@ -147,36 +147,33 @@ fn unauthorized() -> Response<Body> {
 pub(crate) fn unavailable() -> Response<Body> {
     text(
         StatusCode::SERVICE_UNAVAILABLE,
-        "git-acl : règles d'accès indisponibles",
+        "git-acl: access rules unavailable",
     )
 }
 
 pub(crate) fn bad_gateway() -> Response<Body> {
-    text(
-        StatusCode::BAD_GATEWAY,
-        "git-acl : serveur Git indisponible",
-    )
+    text(StatusCode::BAD_GATEWAY, "git-acl: Git server unavailable")
 }
 
 pub(crate) fn busy() -> Response<Body> {
     let mut r = text(
         StatusCode::SERVICE_UNAVAILABLE,
-        "git-acl : serveur Git occupé, réessayez",
+        "git-acl: Git server busy, try again",
     );
     r.headers_mut()
         .insert(header::RETRY_AFTER, "5".parse().unwrap());
     r
 }
 
-/// Filtre pour un journal d'information : début de son empreinte SHA-256 (le texte du filtre
-/// nomme des chemins ; il n'est journalisé qu'au niveau `debug`).
+/// Filter identifier for info logs: prefix of its SHA-256 digest (the filter text contains
+/// paths and is only logged at `debug` level).
 pub(crate) fn filter_id(filter: &str) -> String {
     let d = ring::digest::digest(&ring::digest::SHA256, filter.as_bytes());
     d.as_ref()[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Corps de réponse qui garde la session (bail josh compris) jusqu'à la fin de la
-/// transmission : le clone est envoyé après le retour du gestionnaire.
+/// Response body that holds the session (including the josh lease) until streaming finishes:
+/// the clone payload is sent after the handler returns.
 struct HoldSession<S> {
     inner: Pin<Box<S>>,
     _session: RepoSession,
@@ -216,7 +213,7 @@ where
         );
     }
 
-    /// Commit H auquel `want` a été annoncé à `user` dans ce dépôt, s'il l'a été récemment.
+    /// Commit H at which `want` was advertised to `user` in this repo, if recent.
     fn announced_head(&self, s: &RepoSession, user: &str, want: &str) -> Option<String> {
         self.announced
             .lock()
@@ -226,27 +223,27 @@ where
             .map(|(h, _)| h)
     }
 
-    /// Chaîne complète d'une requête.
+    /// Full request pipeline.
     pub async fn handle(&self, req: Request<Body>) -> Response<Body> {
         let path = req.uri().path().to_string();
         let query = req.uri().query().map(str::to_string);
         if path.len() + query.as_deref().map_or(0, str::len) > MAX_URI_LEN {
-            return text(StatusCode::URI_TOO_LONG, "git-acl : adresse trop longue");
+            return text(StatusCode::URI_TOO_LONG, "git-acl: URI too long");
         }
 
-        // 0. Routes fixes.
+        // 0. Fixed routes.
         if path == "/ready" {
             return self.ready().await;
         }
         if path == "/healthz" {
-            // Vivant (le processus répond) ; l'aptitude à servir est `/ready`.
+            // Liveness (process responds); readiness to serve is `/ready`.
             return text(StatusCode::OK, "ok");
         }
         if path == PROTECTED_RESOURCE_PATH && req.method() == Method::GET {
             return self.protected_resource();
         }
 
-        // 1. Chemin : réponse qui ne dépend d'aucun état (rien n'est révélé).
+        // 1. Path: stateless response (reveals nothing).
         let Some((repo_path, suffix)) = parse_git_path(&path) else {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
         };
@@ -255,7 +252,7 @@ where
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
         }
 
-        // 2. Identité, avant toute question sur le dépôt.
+        // 2. Identity, before checking anything about the repository.
         let Some((basic_user, password)) = basic_credentials(req.headers()) else {
             return unauthorized();
         };
@@ -264,27 +261,27 @@ where
             Verdict::Refused(why) => {
                 tracing::info!(
                     provider = self.gw.identity.name(),
-                    "jeton refusé : {}",
+                    "token refused: {}",
                     loggable(&why, 200)
                 );
                 return unauthorized();
             }
             Verdict::Unavailable(why) => {
-                // Pas de WWW-Authenticate : git ne doit pas effacer le jeton enregistré.
+                // No WWW-Authenticate: git must not erase the saved token.
                 tracing::error!(
                     provider = self.gw.identity.name(),
-                    "identité indisponible : {}",
+                    "identity unavailable: {}",
                     loggable(&why, 200)
                 );
                 return text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl : fournisseur d'identité indisponible",
+                    "git-acl: identity provider unavailable",
                 );
             }
         };
         let user = identity.person.clone();
 
-        // 3. Locataire.
+        // 3. Tenant.
         let host = req
             .headers()
             .get(header::HOST)
@@ -298,20 +295,20 @@ where
         let resolution = match self.gw.tenants.resolve(&target, &identity).await {
             Ok(r) => r,
             Err(TenantError::Unknown) => {
-                tracing::info!(%user, repo = %repo_path.as_str(), "dépôt inconnu ou sans accès");
+                tracing::info!(%user, repo = %repo_path.as_str(), "unknown repository or access denied");
                 return text(StatusCode::NOT_FOUND, UNKNOWN_REPO);
             }
             Err(TenantError::Unavailable(why)) => {
                 tracing::error!(
                     tenants = self.gw.tenants.name(),
-                    "locataires indisponibles : {}",
+                    "tenants unavailable: {}",
                     loggable(&why, 300)
                 );
                 return text(StatusCode::SERVICE_UNAVAILABLE, TENANTS_UNAVAILABLE);
             }
         };
 
-        // 4. Bail josh, durcissement.
+        // 4. Josh lease, hardening.
         let op = if route == Route::ReceivePack {
             JoshOp::Write
         } else {
@@ -320,11 +317,11 @@ where
         let lease = match self.gw.josh.lease(&resolution.tenant, op).await {
             Ok(l) => l,
             Err(JoshError::Busy) => {
-                tracing::warn!(tenant = %resolution.tenant.id, "josh occupé (réserve saturée ou entretien des paquets)");
+                tracing::warn!(tenant = %resolution.tenant.id, "josh busy (pool saturated or pack maintenance)");
                 return busy();
             }
             Err(JoshError::Unavailable(why)) => {
-                tracing::error!(tenant = %resolution.tenant.id, "josh indisponible : {}", loggable(&why, 300));
+                tracing::error!(tenant = %resolution.tenant.id, "josh unavailable: {}", loggable(&why, 300));
                 return unavailable();
             }
         };
@@ -336,16 +333,22 @@ where
         match session.josh.hardening.load(Ordering::SeqCst) {
             JOSH_HARDENED => {}
             JOSH_UNKNOWN => {
-                // Première utilisation de ce josh : rien n'est relayé avant la vérification.
+                // First use of this josh instance: nothing is relayed before verification.
                 if let Err(e) = self.check_josh(&session).await {
-                    tracing::warn!(%user, tenant = %session.tenant.id, "durcissement de josh non vérifié : {e}");
+                    tracing::warn!(%user, tenant = %session.tenant.id, "josh hardening unverified: {e}");
                     return unavailable();
                 }
             }
             _ => return unavailable(),
         }
 
-        // 5–6. Droits et relais.
+        // 5. Name in rules: `.org/users.yaml` directory at tip (`iss` + `sub` key).
+        let user = match self.person(&session, &identity).await {
+            Ok(u) => u,
+            Err(r) => return r,
+        };
+
+        // 6-7. Permissions and relay.
         match route {
             Route::Advertise => self.advertise(&session, &user).await,
             Route::Upload => self.upload(session, &user, req).await,
@@ -355,18 +358,65 @@ where
         }
     }
 
-    /// L'adresse annoncée vient de `PUBLIC_URL` (obligatoire en OIDC), jamais de l'en-tête
-    /// `Host` (SEC-13). Le contenu vient du module d'identité (`None` → 404, cas de `dev`).
+    /// Name of `identity` in permission rules, according to `.org/users.yaml` at the last
+    /// seen tip (read from josh if none yet). A name already assigned to another person is
+    /// refused (403): another account never inherits their permissions.
+    async fn person(
+        &self,
+        s: &RepoSession,
+        identity: &AuthenticatedIdentity,
+    ) -> Result<String, Response<Body>> {
+        let known = self.last_head.lock().unwrap().get(&s.cache_key());
+        let head = match known {
+            Some(h) => h,
+            None => self.current_head(s).await?,
+        };
+        let acl = match self.gw.policy.rules_at(s, &head).await {
+            Ok(a) => a,
+            Err(e) => return Err(self.rules_failure(s, &identity.person, &e).await),
+        };
+        let claimed = acl::Claimed {
+            issuer: identity.issuer.as_deref(),
+            subject: &identity.external_subject,
+            email: identity.email.as_deref(),
+            derived: &identity.person,
+        };
+        let sub = loggable(&identity.external_subject, 200);
+        match acl.resolve_person(claimed) {
+            Ok(acl::Person::Pending(name)) => {
+                tracing::warn!(user = %name, %sub, "pending binding: add this sub to {}", acl::USERS_PATH);
+                Ok(name)
+            }
+            Ok(p) => Ok(p.name().to_string()),
+            Err(acl::DirectoryError::Unlisted) => {
+                tracing::warn!(user = %identity.person, %sub, path = acl::USERS_PATH, "access denied: account absent from directory");
+                Err(text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: access denied: account not authorized for this repository",
+                ))
+            }
+            Err(acl::DirectoryError::NameTaken(name)) => {
+                tracing::warn!(user = %name, %sub, path = acl::USERS_PATH, "access denied: name already bound to another user");
+                Err(text(
+                    StatusCode::FORBIDDEN,
+                    "git-acl: access denied: account not authorized for this repository",
+                ))
+            }
+        }
+    }
+
+    /// Advertised URL comes from `PUBLIC_URL` (required in OIDC), never from the `Host`
+    /// header (SEC-13). Content comes from the identity module (`None` → 404, `dev` case).
     fn protected_resource(&self) -> Response<Body> {
         let origin = self.gw.cfg.public_url.clone();
         let Some(doc) = self.gw.identity.discovery(origin.as_deref().unwrap_or("")) else {
             return text(StatusCode::NOT_FOUND, NOT_FOUND);
         };
         if origin.is_none() {
-            tracing::error!("PUBLIC_URL absent : découverte indisponible");
+            tracing::error!("PUBLIC_URL unset: discovery unavailable");
             return text(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "git-acl : PUBLIC_URL non configuré",
+                "git-acl: PUBLIC_URL not configured",
             );
         }
         let mut body = serde_json::json!({
@@ -389,14 +439,14 @@ where
         )
     }
 
-    /// Aptitude à servir : identité prête, josh prêt, locataires joignables ; avec un dépôt fixe
-    /// (mono-locataire), durcissement vérifié et règles lisibles à la tête. Un succès est gardé
-    /// `READY_TTL` tant que la tête vue par les requêtes ne change pas ; un échec n'est jamais
-    /// gardé. Une seule sonde à la fois (SEC-15).
+    /// Readiness: identity ready, josh ready, tenants reachable; with a fixed repo
+    /// (single-tenant), hardening verified and tip rules readable. A success is cached for
+    /// `READY_TTL` while the tip seen by requests does not change; a failure is never cached.
+    /// Single concurrent probe (SEC-15).
     async fn ready(&self) -> Response<Body> {
         let not_ready = |why: &str| text(StatusCode::SERVICE_UNAVAILABLE, why);
         if !self.gw.josh.is_ready().await {
-            return not_ready("pas prêt");
+            return not_ready("not ready");
         }
         let mut cache = self.limits.ready.lock().await;
         if let Some((at, key, head)) = cache.as_ref() {
@@ -407,19 +457,19 @@ where
         }
         *cache = None;
         if !self.gw.identity.is_ready().await {
-            return not_ready("fournisseur d'identité indisponible");
+            return not_ready("identity provider unavailable");
         }
         let resolution = match self.gw.tenants.probe().await {
             Ok(Some(r)) => r,
             Ok(None) => return text(StatusCode::OK, "ok"),
             Err(e) => {
-                tracing::warn!("/ready : locataires indisponibles : {e:?}");
-                return not_ready("locataires indisponibles");
+                tracing::warn!("/ready: tenants unavailable: {e:?}");
+                return not_ready("tenants unavailable");
             }
         };
         let lease = match self.gw.josh.lease(&resolution.tenant, JoshOp::Read).await {
             Ok(l) => l,
-            Err(_) => return not_ready("pas prêt"),
+            Err(_) => return not_ready("not ready"),
         };
         let session = RepoSession {
             tenant: resolution.tenant,
@@ -427,23 +477,23 @@ where
             josh: lease,
         };
         if session.josh.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
-            return not_ready("pas prêt");
+            return not_ready("not ready");
         }
         let head = match self.current_head(&session).await {
             Ok(h) => h,
-            Err(_) => return not_ready("règles indisponibles"),
+            Err(_) => return not_ready("rules unavailable"),
         };
         if self.gw.policy.rules_at(&session, &head).await.is_ok() {
             *cache = Some((Instant::now(), session.cache_key(), head));
             text(StatusCode::OK, "ok")
         } else {
-            not_ready("règles indisponibles")
+            not_ready("rules unavailable")
         }
     }
 
-    /// Tâche de fond de [`crate::serve`] : vérifie le durcissement de josh sur le dépôt fixe
-    /// (`tenants.probe()`), une sonde par seconde jusqu'au succès. Un josh non durci arrête le
-    /// processus (code 2). Sans dépôt fixe : rien (vérification à la première utilisation).
+    /// Background task of [`crate::serve`]: verifies josh hardening on the fixed repo
+    /// (`tenants.probe()`), probing once per second until verified. An unhardened josh aborts
+    /// the process (exit code 2). Without a fixed repo: exits (verified on first use).
     pub async fn hardening_probe(&self) {
         let mut warned = false;
         loop {
@@ -461,7 +511,7 @@ where
                             _ => self.check_josh(&session).await,
                         }
                     }
-                    Err(JoshError::Unavailable(why)) if why.contains("non durci") => {
+                    Err(JoshError::Unavailable(why)) if why.contains("unhardened") => {
                         Err(PktError::NotHardened(why))
                     }
                     Err(e) => Err(PktError::Encoding(format!("{e:?}"))),
@@ -470,18 +520,16 @@ where
             };
             match r {
                 Ok(()) => {
-                    tracing::info!("josh-proxy durci : vérifié");
+                    tracing::info!("hardened josh-proxy: verified");
                     return;
                 }
                 Err(e @ PktError::NotHardened(_)) => {
-                    tracing::error!("{e} ; la passerelle refuse de démarrer");
+                    tracing::error!("{e}; gateway refusing to start");
                     std::process::exit(2);
                 }
                 Err(e) => {
                     if !warned {
-                        tracing::warn!(
-                            "josh pas encore vérifié (nouvel essai chaque seconde) : {e}"
-                        );
+                        tracing::warn!("josh not yet verified (retrying every second): {e}");
                         warned = true;
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -490,9 +538,9 @@ where
         }
     }
 
-    /// Vérifie le durcissement du josh de `s` : lit l'annonce de la vue des droits à la tête et
-    /// refuse les capacités d'un josh non durci. Écrit le résultat dans
-    /// `s.josh.hardening` (un josh non durci coupe le service de ce josh).
+    /// Verifies hardening of `s`'s josh: reads the rights-view advertisement at tip and
+    /// rejects capabilities of an unhardened josh. Records the outcome in `s.josh.hardening`
+    /// (an unhardened josh cuts off service for that josh).
     pub async fn check_josh(&self, s: &RepoSession) -> Result<(), PktError> {
         let head = self
             .gw
@@ -514,7 +562,7 @@ where
             .map_err(|e| PktError::Encoding(e.to_string()))?;
         if !resp.status().is_success() {
             return Err(PktError::Encoding(format!(
-                "josh a répondu {}",
+                "josh returned {}",
                 resp.status()
             )));
         }
@@ -527,8 +575,8 @@ where
         r
     }
 
-    /// Réponse à une erreur de lecture des règles. Refus de l'amont (401/403 de josh) : 502 et
-    /// le résolveur de locataires est prévenu (jamais 401 : git effacerait le jeton).
+    /// Response for a rules-loading failure. Upstream denial (401/403 from josh): 502 and
+    /// tenant resolver is notified (never 401: git would erase the user's token).
     pub(crate) async fn rules_failure(
         &self,
         s: &RepoSession,
@@ -547,11 +595,11 @@ where
         }
     }
 
-    /// L'amont refuse une lecture avec l'accès fourni.
+    /// Upstream refused a read with the supplied credentials.
     pub(crate) async fn upstream_read_denied(&self, s: &RepoSession, user: &str, code: u16) {
         tracing::error!(
             %user, tenant = %s.tenant.id, repo = %s.tenant.repo, status = code,
-            "ALERTE configuration amont : l'amont refuse la lecture avec l'accès de service"
+            "ALERT upstream configuration: upstream refused read with service credentials"
         );
         self.gw.tenants.upstream_denied(&s.tenant).await;
     }
@@ -567,14 +615,14 @@ where
             }
             Err(e) => {
                 if !matches!(e, RulesError::UpstreamDenied(_)) {
-                    tracing::error!(tenant = %s.tenant.id, "tête de {} illisible : {e}", s.tenant.branch);
+                    tracing::error!(tenant = %s.tenant.id, "tip of {} unreadable: {e}", s.tenant.branch);
                 }
                 Err(self.rules_failure(s, "-", &e).await)
             }
         }
     }
 
-    /// Filtre de `user` au commit `head` (coupure dans le temps comprise), ou la réponse de refus.
+    /// Filter for `user` at commit `head` (including history cutoff), or refusal response.
     pub(crate) async fn filter_at(
         &self,
         s: &RepoSession,
@@ -584,39 +632,39 @@ where
         match self.gw.policy.view_at(s, head, user).await {
             Ok(Some(v)) => Ok(v.filter),
             Ok(None) => {
-                tracing::info!(%user, %head, "aucun accès");
+                tracing::info!(%user, %head, "no access");
                 Err(text(
                     StatusCode::FORBIDDEN,
-                    "git-acl : aucun accès à ce dépôt",
+                    "git-acl: no access to this repository",
                 ))
             }
             Err(ViewError::Rules(e)) => Err(self.rules_failure(s, user, &e).await),
             Err(ViewError::Period(PeriodError::Compile(e))) => {
-                tracing::error!(%user, %head, "compilation du filtre impossible : {e}");
+                tracing::error!(%user, %head, "filter compilation failed: {e}");
                 Err(text(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "git-acl : règles non compilables",
+                    "git-acl: rules not compilable",
                 ))
             }
             Err(ViewError::Period(e)) => {
-                // Journal sans filtre ni chemin : la cause, le nombre de périodes, la longueur.
-                tracing::error!(%user, %head, "vue indisponible : {e}");
+                // Log without filter or paths: cause, number of periods, length.
+                tracing::error!(%user, %head, "view unavailable: {e}");
                 Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl : vue indisponible : prévenez un super-admin",
+                    "git-acl: view unavailable: contact a super-admin",
                 ))
             }
             Err(e @ ViewError::NonLinear { .. }) => {
                 tracing::error!(%user, %head, "{e}");
                 Err(text(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "git-acl : historique non linéaire sur main : coupure dans le temps non sûre",
+                    "git-acl: non-linear history on main: history cutoff unsafe",
                 ))
             }
         }
     }
 
-    /// `GET info/refs` : tête H, règles de H, filtre, annonce de la vue de H, réécrite.
+    /// `GET info/refs`: tip H, rules at H, filter, rewritten advertisement of H's view.
     async fn advertise(&self, s: &RepoSession, user: &str) -> Response<Body> {
         let head = match self.current_head(s).await {
             Ok(h) => h,
@@ -627,7 +675,7 @@ where
             Err(r) => return r,
         };
         tracing::info!(%user, tenant = %s.tenant.id, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"info/refs", "fetch");
-        tracing::debug!(%user, %head, %filter, "fetch : filtre");
+        tracing::debug!(%user, %head, %filter, "fetch: filter");
         let adv = match self.pinned_advertisement(s, user, &head, &filter).await {
             Ok(a) => a,
             Err(r) => return r,
@@ -647,8 +695,8 @@ where
         )
     }
 
-    /// Annonce de la vue `filter` au commit `head` lue chez josh, réécrite et contrôlée
-    /// (durcissement de josh compris).
+    /// Advertisement of view `filter` at commit `head` read from josh, rewritten and checked
+    /// (including josh hardening).
     pub(crate) async fn pinned_advertisement(
         &self,
         s: &RepoSession,
@@ -667,7 +715,7 @@ where
         let resp = match out.send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!(%user, "josh-proxy injoignable : {e:#}");
+                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
                 return Err(bad_gateway());
             }
         };
@@ -684,12 +732,12 @@ where
         let raw = match resp.bytes().await {
             Ok(b) => b,
             Err(e) => {
-                tracing::error!(%user, "annonce de josh interrompue : {e:#}");
+                tracing::error!(%user, "josh advertisement interrupted: {e:#}");
                 return Err(bad_gateway());
             }
         };
         if !status.is_success() {
-            tracing::error!(%user, %head, %status, "josh refuse l'annonce : {}",
+            tracing::error!(%user, %head, %status, "josh rejected advertisement: {}",
                 loggable(&String::from_utf8_lossy(&raw), 300));
             return Err(bad_gateway());
         }
@@ -703,15 +751,15 @@ where
                 Err(unavailable())
             }
             Err(e) => {
-                tracing::error!(%user, %head, "annonce de josh refusée : {e}");
+                tracing::error!(%user, %head, "josh advertisement rejected: {e}");
                 Err(bad_gateway())
             }
         }
     }
 
-    /// `POST git-upload-pack` : servi au commit H auquel l'identifiant demandé a été annoncé à
-    /// cette identité ; à défaut, à la tête actuelle. Dans les deux cas, le filtre vient des
-    /// règles du même H que l'adresse épinglée. La session vit jusqu'à la fin du corps.
+    /// `POST git-upload-pack`: served at the commit H where the requested SHA was advertised
+    /// to this identity; otherwise at the current tip. In both cases, the filter comes from
+    /// the rules of the same H as the pinned URL. Session lives until the body finishes.
     async fn upload(&self, s: RepoSession, user: &str, req: Request<Body>) -> Response<Body> {
         let (parts, body) = req.into_parts();
         let raw = match tokio::time::timeout(
@@ -721,11 +769,11 @@ where
         .await
         {
             Ok(Ok(b)) => b,
-            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl : demande trop lente"),
+            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "git-acl: request timed out"),
             Ok(Err(_)) => {
                 return text(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "git-acl : demande trop volumineuse",
+                    "git-acl: request body too large",
                 )
             }
         };
@@ -736,8 +784,8 @@ where
         let plain = match pktline::decode_body(&raw, encoding, MAX_REQUEST_BODY) {
             Ok(b) => b,
             Err(e) => {
-                tracing::info!(%user, "demande d'objets illisible : {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+                tracing::info!(%user, "unreadable upload-pack request: {e}");
+                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
         let wants = match pktline::parse_upload_request(&plain) {
@@ -745,18 +793,18 @@ where
             Ok(UploadRequest::V2) => {
                 return text(
                     StatusCode::BAD_REQUEST,
-                    "git-acl : protocole v2 non annoncé, utiliser v0",
+                    "git-acl: protocol v2 not advertised, use v0",
                 )
             }
             Err(e) => {
-                tracing::info!(%user, "demande d'objets illisible : {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+                tracing::info!(%user, "unreadable upload-pack request: {e}");
+                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
 
-        // Chaque `want` doit être la pointe de la vue annoncée à cette identité dans ce dépôt :
-        // en HTTP (sans état), git upload-pack chez josh sert tout objet atteignable depuis ses
-        // références internes, vues non filtrées comprises (SEC-01, mesuré par T-SHA-02).
+        // Every `want` must be the view tip advertised to this identity in this repo:
+        // over stateless HTTP, git upload-pack inside josh serves any object reachable from
+        // its internal refs, including unfiltered views (SEC-01, measured by T-SHA-02).
         let announced = wants
             .first()
             .and_then(|w| self.announced_head(&s, user, w))
@@ -767,7 +815,7 @@ where
             });
         let (head, pinned, filter) = match announced {
             Some(h) => match self.filter_at(&s, user, &h).await {
-                Ok(f) => (h, "annonce", f),
+                Ok(f) => (h, "advertised", f),
                 Err(r) => return r,
             },
             None => {
@@ -786,18 +834,18 @@ where
                 match &adv.tip {
                     Some(tip) if wants.iter().all(|w| w == tip) => {
                         self.remember(&s, user, tip, &head);
-                        (head, "tête", filter)
+                        (head, "head", filter)
                     }
                     _ => {
-                        tracing::warn!(%user, wants = wants.len(), "demande d'objets non annoncés refusée");
-                        return text(StatusCode::FORBIDDEN, "git-acl : objet non annoncé");
+                        tracing::warn!(%user, wants = wants.len(), "request for unadvertised objects refused");
+                        return text(StatusCode::FORBIDDEN, "git-acl: unadvertised object");
                     }
                 }
             }
         };
         let url = format!("{}/git-upload-pack", s.pinned_url(&head, &filter));
         tracing::info!(%user, tenant = %s.tenant.id, %head, filter_len = filter.len(), filter_sha = %filter_id(&filter), rest = %"git-upload-pack", commit = %pinned, "fetch");
-        tracing::debug!(%user, %head, %filter, "fetch : filtre");
+        tracing::debug!(%user, %head, %filter, "fetch: filter");
 
         let mut out = self.gw.http.post(&url);
         for name in REQUEST_HEADERS {
@@ -811,7 +859,7 @@ where
         let resp = match out.body(plain).send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!(%user, "josh-proxy injoignable : {e:#}");
+                tracing::error!(%user, "josh-proxy unreachable: {e:#}");
                 return bad_gateway();
             }
         };
@@ -822,7 +870,7 @@ where
                 return bad_gateway();
             }
             let body = resp.bytes().await.unwrap_or_default();
-            tracing::error!(%user, %head, %status, "josh refuse la demande d'objets : {}",
+            tracing::error!(%user, %head, %status, "josh rejected upload-pack request: {}",
                 loggable(&String::from_utf8_lossy(&body), 300));
             return bad_gateway();
         }
@@ -840,8 +888,8 @@ where
     }
 }
 
-/// Note le résultat du contrôle des capacités de josh dans la session. Un josh non durci coupe
-/// le service de ce josh.
+/// Records the outcome of josh capability verification in the session. An unhardened josh
+/// shuts down service for that josh.
 fn josh_checked(s: &RepoSession, r: &Result<(), PktError>) {
     match r {
         Ok(()) => {
@@ -854,7 +902,7 @@ fn josh_checked(s: &RepoSession, r: &Result<(), PktError>) {
         }
         Err(e @ PktError::NotHardened(_)) => {
             if s.josh.hardening.swap(JOSH_UNSAFE, Ordering::SeqCst) != JOSH_UNSAFE {
-                tracing::error!("{e} ; service coupé");
+                tracing::error!("{e}; service halted");
             }
         }
         Err(_) => {}
@@ -879,6 +927,9 @@ mod tests {
     const H1: &str = "1111111111111111111111111111111111111111";
     const H2: &str = "2222222222222222222222222222222222222222";
     const HBAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    /// Tip whose rules include a `.org/users.yaml` directory.
+    const HDIR: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const TEST_ISS: &str = "https://iss.test";
     const CAPS: &str = "multi_ack thin-pack side-band side-band-64k ofs-delta shallow no-done";
 
     #[test]
@@ -899,7 +950,7 @@ mod tests {
         assert_eq!(route(&get, "/info/refs", None), Route::NotFound);
         assert_eq!(route(&get, "/git-upload-pack", None), Route::NotFound);
         assert_eq!(route(&post, "/info/refs", up), Route::NotFound);
-        // Filtre ou commit forgé par le client : refusé dès le chemin.
+        // Client-forged filter or commit: rejected at path parsing.
         for p in [
             "/etdej/git-acl-demo.git:/.git/info/refs",
             "/etdej/git-acl-demo.git@0123456789012345678901234567890123456789.git/info/refs",
@@ -932,7 +983,7 @@ mod tests {
         assert_eq!(basic_credentials(&HeaderMap::new()), None);
     }
 
-    // ---- Passerelle complète devant un faux josh (serveur HTTP local) et de faux modules.
+    // ---- Full gateway in front of a fake josh (local HTTP server) and fake modules.
 
     struct Src {
         head: Mutex<String>,
@@ -940,8 +991,8 @@ mod tests {
     fn rules(rh: &str) -> Vec<(String, String)> {
         vec![
             (
-                ".org/admins.yaml".into(),
-                "version: 1\nadmins:\n  - etienne\n".into(),
+                ".org/users.yaml".into(),
+                "version: 2\nusers:\n  etienne:\n    admin: true\n    email: etienne@acme.test\n  claire:\n    email: claire@acme.test\n".into(),
             ),
             (
                 ".org/groups/rh.yaml".into(),
@@ -973,13 +1024,23 @@ mod tests {
                     rules("version: 2\ninherit: false\ngrants:\n  etienne: admin\n"),
                 ),
                 HBAD => ("tb".into(), rules("version: 2\nnope: 1\n")),
-                _ => anyhow::bail!("inconnu"),
+                HDIR => {
+                    let mut r = rules("version: 2\ngrants:\n  \"@rh\": write\n");
+                    r.retain(|(p, _)| p != ".org/users.yaml");
+                    r.push((
+                        ".org/users.yaml".into(),
+                        format!(
+                            "version: 2\nusers:\n  etienne:\n    admin: true\n    iss: {TEST_ISS}\n    sub: user_e\n  claire:\n    email: claire@acme.test\n"
+                        ),
+                    ));
+                    ("td".into(), r)
+                }
+                _ => anyhow::bail!("unknown"),
             })
         }
     }
 
-    /// Identité de test : le nom d'utilisateur Basic ; mot de passe `refuse` → 401,
-    /// `panne` → 503.
+    /// Test identity: Basic username; password `refuse` → 401, `outage` → 503.
     #[derive(Default)]
     struct Who {
         discovery: Option<ProtectedResourceMetadata>,
@@ -990,11 +1051,25 @@ mod tests {
         }
         async fn identify(&self, user: &str, secret: &str) -> Verdict {
             match secret {
-                "refuse" => Verdict::Refused("jeton refusé".into()),
-                "panne" => Verdict::Unavailable("émetteur injoignable".into()),
+                "refuse" => Verdict::Refused("token refused".into()),
+                "outage" => Verdict::Unavailable("issuer unreachable".into()),
+                // `oidc:<sub>:<email>`: identity with issuer, like an OIDC token.
+                s if s.starts_with("oidc:") => {
+                    let mut parts = s.splitn(3, ':').skip(1);
+                    let sub = parts.next().unwrap_or_default();
+                    let email = parts.next().filter(|e| !e.is_empty());
+                    Verdict::Person(AuthenticatedIdentity {
+                        person: user.into(),
+                        external_subject: sub.into(),
+                        issuer: Some(TEST_ISS.into()),
+                        email: email.map(str::to_string),
+                    })
+                }
                 _ => Verdict::Person(AuthenticatedIdentity {
                     person: user.into(),
                     external_subject: format!("sub-{user}"),
+                    issuer: None,
+                    email: None,
                 }),
             }
         }
@@ -1009,7 +1084,7 @@ mod tests {
         }
     }
 
-    /// Un seul dépôt, `private/depot` ; compte les appels.
+    /// Single repository, `private/depot`; counts calls.
     #[derive(Default)]
     struct One {
         resolved: AtomicUsize,
@@ -1051,7 +1126,7 @@ mod tests {
 
     type TestApp = App<One, Who, Src, StaticJosh>;
 
-    /// Identifiant de la vue servie par le faux josh pour (commit, filtre).
+    /// View commit SHA served by fake josh for `(commit, filter)`.
     fn view_id(head: &str, filter: &str) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&(head, filter), &mut h);
@@ -1060,9 +1135,9 @@ mod tests {
 
     type Seen = Arc<Mutex<Vec<String>>>;
 
-    /// Faux josh : annonce v0 d'une adresse épinglée (avec une étiquette et une autre branche
-    /// en plus), et pour une demande d'objets renvoie la liste des `want` et l'adresse. `deny` :
-    /// 403 à tout (l'amont refuse l'accès de service).
+    /// Fake josh: v0 advertisement of a pinned URL (plus an extra tag), and for upload-pack
+    /// returns the list of `want`s and URL params. `deny`: 403 on everything (upstream
+    /// refuses service credentials).
     async fn fake_josh(unsafe_caps: bool, deny: Arc<AtomicBool>) -> (String, Seen) {
         let seen: Seen = Arc::default();
         let s2 = seen.clone();
@@ -1280,7 +1355,7 @@ mod tests {
         r.body(Body::empty()).unwrap()
     }
 
-    /// Statut, en-têtes et corps d'une réponse, pour comparer octet pour octet.
+    /// Response status, headers, and body, for byte-for-byte comparison.
     async fn snapshot(r: Response<Body>) -> (StatusCode, Vec<(String, Vec<u8>)>, Vec<u8>) {
         let st = r.status();
         let mut h: Vec<(String, Vec<u8>)> = r
@@ -1303,7 +1378,7 @@ mod tests {
         let other = "/autre/depot.git/info/refs?service=git-upload-pack";
         let a = snapshot(respond(&app, get(mine, None)).await).await;
         let b = snapshot(respond(&app, get(other, None)).await).await;
-        // Jeton refusé : réponse identique, octet pour octet.
+        // Refused token: byte-for-byte identical response.
         let c =
             snapshot(respond(&app, get(other, Some(&basic_with("claire", "refuse")))).await).await;
         let d = snapshot(respond(&app, get(mine, Some("Bearer abc"))).await).await;
@@ -1318,6 +1393,34 @@ mod tests {
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 0);
     }
 
+    /// Directory: name comes from (`iss`, `sub`), never solely from the provider's name.
+    #[tokio::test]
+    async fn directory_names_people_by_issuer_and_subject() {
+        let (app, _) = gateway(false).await;
+        set_head(&app, HDIR);
+        let path = "/private/depot.git/info/refs?service=git-upload-pack";
+        let go = |user: &'static str, secret: &'static str| {
+            let app = app.clone();
+            async move {
+                snapshot(respond(&app, get(path, Some(&basic_with(user, secret)))).await).await
+            }
+        };
+        // Right subject regardless of provider-derived name: etienne (super-admin).
+        let (status, _, _) = go("et", "oidc:user_e:et@gmail.com").await;
+        assert_eq!(status, StatusCode::OK);
+        // Another account whose derived name is "etienne": refused, never gets etienne's rights.
+        let (status, _, body) = go("etienne", "oidc:user_x:etienne@gmail.com").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
+        // Entry without sub: verified email binds claire (@rh), regardless of derived name.
+        let (status, _, _) = go("cl", "oidc:user_c:claire@acme.test").await;
+        assert_eq!(status, StatusCode::OK);
+        // Unlisted in directory: refused with the same opaque 403.
+        let (status, _, body) = go("zoe", "oidc:user_z:zoe@gmail.com").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
+    }
+
     #[tokio::test]
     async fn identity_unavailable_is_503_without_challenge() {
         let (app, _) = gateway(false).await;
@@ -1325,7 +1428,7 @@ mod tests {
             &app,
             get(
                 "/private/depot.git/info/refs?service=git-upload-pack",
-                Some(&basic_with("claire", "panne")),
+                Some(&basic_with("claire", "outage")),
             ),
         )
         .await;
@@ -1358,7 +1461,7 @@ mod tests {
         assert_eq!(st, StatusCode::NOT_FOUND);
         assert_eq!(body, body2);
         assert_eq!(app.gw.tenants.resolved.load(Ordering::SeqCst), 2);
-        // josh n'est jamais appelé pour un dépôt inconnu.
+        // josh is never called for an unknown repository.
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -1434,7 +1537,7 @@ mod tests {
             gitfacet_cli_client_id: Some("gfct-cli".into()),
             gitfacet_cli_client_secret: None,
         };
-        // Sans PUBLIC_URL : jamais d'adresse tirée de l'en-tête Host (SEC-13).
+        // Without PUBLIC_URL: never derive an address from the Host header (SEC-13).
         let who = Who {
             discovery: Some(meta.clone()),
         };
@@ -1467,7 +1570,7 @@ mod tests {
     #[tokio::test]
     async fn same_commit_for_rules_and_content_and_single_branch() {
         let (app, seen) = gateway(false).await;
-        // Avant toute vérification de josh : la première requête la fait, avant de relayer.
+        // Before any josh verification: the first request checks it before relaying.
         assert_eq!(app.gw.josh.hardening().load(Ordering::SeqCst), JOSH_UNKNOWN);
         assert_eq!(
             upload_req(&app, "claire", H1, false).await.0,
@@ -1491,7 +1594,7 @@ mod tests {
                 && !s.contains("_1111")
                 && !s.contains("tags")
         );
-        // Annonce et règles lues au même commit H1 (claire lit rh/ à H1).
+        // Advertisement and rules read at the same commit H1 (claire reads rh/ at H1).
         let f1 = filter(&app, H1, "claire").await;
         let tip1 = view_id(H1, &f1);
         assert!(s.contains(&tip1));
@@ -1501,15 +1604,15 @@ mod tests {
             .iter()
             .any(|u| u.contains(&format!("depot.git@{H1}{f1}.git/info/refs"))));
 
-        // main avance (H2 ferme rh/ à claire) entre l'annonce et la demande d'objets :
-        // la demande du tip annoncé est servie à H1, avec les règles de H1.
+        // main advances (H2 closes rh/ to claire) between advertisement and upload-pack:
+        // the request for the advertised tip is served at H1, with H1's rules.
         set_head(&app, H2);
         let (st, out) = upload_req(&app, "claire", &tip1, true).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(out, format!("pin={H1} filter={f1} wants={tip1}"));
 
-        // Une demande qui ne correspond à aucune annonce part à la tête actuelle H2, avec les
-        // règles de H2 : jamais le filtre de H1 sur le contenu de H2.
+        // A request matching no advertisement goes to current tip H2, with H2's rules:
+        // never H1's filter on H2's content.
         let f2 = filter(&app, H2, "claire").await;
         assert_ne!(f1, f2);
         let tip2 = view_id(H2, &f2);
@@ -1517,16 +1620,16 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(out, format!("pin={H2} filter={f2} wants={tip2}"));
 
-        // Un identifiant qui n'est pas la pointe annoncée (commit non filtré, objet caché) est
-        // refusé : josh servirait tout objet atteignable depuis ses références internes.
+        // An ID that is not the advertised tip (unfiltered commit, hidden object) is refused:
+        // josh would serve any object reachable from its internal refs.
         let (st, _) = upload_req(&app, "claire", H2, false).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
-        // L'annonce faite à claire ne sert pas à une autre identité : table rangée par identité.
+        // An advertisement made to claire cannot be used by another identity: keyed by identity.
         let (st, _) = upload_req(&app, "etienne", &tip1, false).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
 
-        // Nouvelle annonce : elle suit H2.
+        // Fresh advertisement: follows H2.
         let (_, body) = info_refs(&app, "claire").await;
         assert!(String::from_utf8_lossy(&body).contains(&view_id(H2, &f2)));
         assert!(seen
@@ -1563,7 +1666,7 @@ mod tests {
 
     #[tokio::test]
     async fn unhardened_josh_is_refused() {
-        // Première requête sans vérification préalable : vérifiée sur place, refusée.
+        // First request without prior check: verified inline, refused.
         let (fresh, _) = gateway(true).await;
         assert_eq!(
             info_refs(&fresh, "etienne").await.0,
@@ -1640,10 +1743,10 @@ mod tests {
         app.remember(&s, "claire", "aa", H1);
         assert_eq!(app.announced_head(&s, "claire", "aa").as_deref(), Some(H1));
         assert_eq!(app.announced_head(&s, "bob", "aa"), None);
-        // Autre dépôt (autre espace de travail) : rien.
+        // Another repository (another workspace): nothing.
         let other = RepoSession {
             tenant: TenantContext {
-                id: "autre".into(),
+                id: "other".into(),
                 repo: REPO.into(),
                 branch: "main".into(),
             },

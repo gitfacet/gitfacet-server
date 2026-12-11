@@ -1,53 +1,33 @@
-# `gfct` — CLI GitFacet
+# `gfct` — GitFacet CLI
 
-Connexion OIDC à une passerelle GitFacet et configuration de `git` pour son adresse, à la
-manière de `gh auth login`.
+OIDC login to a GitFacet gateway and scoped `git` credential configuration, similar to `gh auth login`.
 
 ```bash
-cargo install --path cli        # installe le binaire `gfct`
+cargo install --path cli        # installs the `gfct` binary
 gfct auth login --url https://git.acme.test
 git clone https://git.acme.test/acme/brain.git
 ```
 
-## `gfct auth login --url <passerelle>`
+## `gfct auth login --url <gateway>`
 
-1. **Découverte (RFC 9728)** : `GET <passerelle>/.well-known/oauth-protected-resource` donne
-   l'émetteur OIDC (`authorization_servers`) et le client OAuth de la CLI
-   (`gitfacet_cli_client_id`, variable `OIDC_CLI_CLIENT_ID` de la passerelle). Si la
-   passerelle ne les annonce pas : `--issuer` et `--client-id`.
-2. **Connexion** : code d'autorisation + PKCE (S256), `state` et `nonce`, dans le navigateur
-   (`$BROWSER` s'il est défini ; `--no-browser` pour seulement afficher l'adresse). Retour
-   sur `http://127.0.0.1:<port>/callback` (`--callback-port`, aléatoire par défaut).
-   Scopes `openid email profile offline_access` ; avec Google, `openid email` +
-   `access_type=offline`.
-3. **Enregistrement** : jeton d'identité et jeton de renouvellement dans
-   `~/.config/gitfacet/hosts.json` (droits 0600 ; `$GF_CONFIG_DIR` ou `$XDG_CONFIG_HOME`
-   pour changer), rattachés à la seule origine `https://hôte[:port]`.
-4. **git** (sauf `--skip-git-config`) : dans `~/.gitconfig`, pour cette seule adresse,
+1. **Discovery (RFC 9728):** `GET <gateway>/.well-known/oauth-protected-resource` returns the OIDC issuer (`authorization_servers`) and the CLI OAuth client (`gitfacet_cli_client_id`, gateway env var `OIDC_CLI_CLIENT_ID`). If the gateway does not advertise them: pass `--issuer` and `--client-id`.
+2. **Sign-in:** authorization code + PKCE (S256), `state`, and `nonce` in the browser (`$BROWSER` if set; `--no-browser` to print the URL only). Loopback callback on `http://127.0.0.1:<port>/callback` (`--callback-port`, ephemeral by default). Scopes: `openid email profile offline_access`; for Google, `openid email` + `access_type=offline`.
+3. **Storage:** identity token and refresh token stored in `~/.config/gitfacet/hosts.json` (mode `0600`, dir `0700`; override with `$GF_CONFIG_DIR` or `$XDG_CONFIG_HOME`), keyed strictly by origin `https://host[:port]`.
+4. **`git` config** (unless `--skip-git-config`): in `~/.gitconfig`, for that origin only:
    ```
    [credential "https://git.acme.test"]
        helper =
-       helper = !'/chemin/vers/gfct' auth git-credential
+       helper = !'/path/to/gfct' auth git-credential
    ```
-   La première ligne vide les assistants hérités (trousseau…), comme `gh`. Le jeton n'est
-   jamais écrit dans la configuration de git.
+   The first empty line clears inherited helpers (keychain, etc.), just like `gh`. Tokens are never written to git config.
 
-`--url` accepte aussi un hôte seul (`git.acme.test`, https implicite) ou l'adresse d'un dépôt
-(le chemin est ignoré). `http` n'est accepté que sur la boucle locale (`localhost`,
-`127.0.0.1`).
+`--url` also accepts a bare hostname (`git.acme.test`, implicit HTTPS) or a repository URL (path ignored). Plain `http` is accepted only on loopback (`localhost`, `127.0.0.1`).
 
-## Assistant d'identifiants (`gfct auth git-credential`, appelé par git)
+## Credential Helper (`gfct auth git-credential`, invoked by git)
 
-- `get` : rend le jeton seulement si protocole, hôte et port sont exactement ceux d'une
-  passerelle enregistrée ; le renouvelle s'il expire dans moins de 2 min. Sans jeton de
-  renouvellement valide : rien, et un message invite à relancer `gfct auth login`.
-- `erase` (après un `401`) : efface le jeton d'identité refusé. git ne l'appelle pas sur
-  un `503` : le jeton est gardé.
+- `get`: returns the token only if protocol, host, and port exactly match a stored gateway; refreshes automatically if expiring within 2 minutes. Without a valid refresh token, prints nothing to stdout and prompts to re-run `gfct auth login`.
+- `erase` (after HTTP `401`): clears the rejected identity token. `git` does not call `erase` on `503`, preserving the token during outages.
 
-## Client OAuth à déclarer chez le fournisseur
+## OAuth Client Configuration at the Provider
 
-Client **public** (pas de secret), PKCE, URI de retour en boucle locale
-`http://127.0.0.1/callback` (port quelconque), renouvellement autorisé. Son identifiant
-doit figurer dans `OIDC_AUDIENCES` de la passerelle, puisque le jeton d'identité porte
-`aud = client_id`. Google : client « application de bureau », dont le secret (non
-confidentiel) se publie par `OIDC_CLI_CLIENT_SECRET` ou se passe par `--client-secret`.
+Register a **public** client (no confidential secret), with PKCE enabled, loopback redirect URI `http://127.0.0.1/callback` (any port), and refresh enabled. Its client ID must appear in the gateway's `OIDC_AUDIENCES` (or `OIDC_CLI_CLIENT_ID`), as the identity token carries `aud = client_id`. For Google desktop clients, the non-confidential client secret can be published via `OIDC_CLI_CLIENT_SECRET` or passed with `--client-secret`.

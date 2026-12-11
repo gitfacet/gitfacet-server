@@ -1,10 +1,10 @@
-//! Lignes de paquet Git (« pkt-line ») : lecture, écriture, réécriture de l'annonce des
-//! références et lecture des `want` d'une demande d'objets.
+//! Git packet lines ("pkt-line"): parsing, writing, rewriting ref advertisements,
+//! and reading `want` lines from upload-pack requests.
 //!
-//! La passerelle parle toujours le protocole v0 avec josh : elle ne lui transmet pas
-//! l'en-tête `Git-Protocol`, et josh `r26.08.28` répond de toute façon en v0. Un client v2
-//! (le défaut de git) se replie alors sur v0. Toute réponse de josh qui ne serait pas une
-//! annonce v0 est refusée (fermé), jamais relayée telle quelle.
+//! The gateway always speaks protocol v0 with josh: it never forwards the `Git-Protocol`
+//! header, and josh `r26.08.28` replies in v0 anyway. A v2 client (git's default) then
+//! falls back to v0. Any josh response that is not a v0 advertisement is refused (fail closed),
+//! never relayed verbatim.
 
 use std::io::Read;
 
@@ -22,9 +22,9 @@ pub enum Pkt<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PktError {
     Malformed(&'static str),
-    /// La réponse de josh est une annonce v2 : jamais relayée.
+    /// Josh returned a v2 advertisement: never relayed.
     NotV0,
-    /// josh annonce une capacité qui permet de demander un objet non annoncé : josh non durci.
+    /// Josh advertises a capability that allows requesting unadvertised objects: unhardened josh.
     NotHardened(String),
     TooLarge,
     Encoding(String),
@@ -33,40 +33,40 @@ pub enum PktError {
 impl std::fmt::Display for PktError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PktError::Malformed(m) => write!(f, "pkt-line mal formée : {m}"),
-            PktError::NotV0 => write!(f, "annonce de josh en protocole v2, attendu v0"),
+            PktError::Malformed(m) => write!(f, "malformed pkt-line: {m}"),
+            PktError::NotV0 => write!(f, "josh advertised protocol v2, expected v0"),
             PktError::NotHardened(c) => write!(
                 f,
-                "josh-proxy non durci : il annonce « {c} » (uploadpack.allowAnySHA1InWant, \
-                 allowReachableSHA1InWant et allowTipSHA1InWant doivent être à false)"
+                "unhardened josh-proxy: advertises \"{c}\" (uploadpack.allowAnySHA1InWant, \
+                 allowReachableSHA1InWant, and allowTipSHA1InWant must be false)"
             ),
-            PktError::TooLarge => write!(f, "corps trop volumineux"),
-            PktError::Encoding(e) => write!(f, "corps illisible : {e}"),
+            PktError::TooLarge => write!(f, "body too large"),
+            PktError::Encoding(e) => write!(f, "unreadable body: {e}"),
         }
     }
 }
 
 impl std::error::Error for PktError {}
 
-/// Découpe un flux de pkt-lines complet.
+/// Splits a complete pkt-line stream.
 pub fn parse(mut buf: &[u8]) -> Result<Vec<Pkt<'_>>, PktError> {
     let mut out = Vec::new();
     while !buf.is_empty() {
         if buf.len() < 4 {
-            return Err(PktError::Malformed("longueur tronquée"));
+            return Err(PktError::Malformed("truncated length"));
         }
         let len = std::str::from_utf8(&buf[..4])
             .ok()
             .and_then(|s| usize::from_str_radix(s, 16).ok())
-            .ok_or(PktError::Malformed("longueur non hexadécimale"))?;
+            .ok_or(PktError::Malformed("non-hex length"))?;
         match len {
             0 => out.push(Pkt::Flush),
             1 => out.push(Pkt::Delim),
             2 => out.push(Pkt::ResponseEnd),
-            3 => return Err(PktError::Malformed("longueur 3")),
+            3 => return Err(PktError::Malformed("length 3")),
             n => {
                 if buf.len() < n {
-                    return Err(PktError::Malformed("ligne tronquée"));
+                    return Err(PktError::Malformed("truncated line"));
                 }
                 out.push(Pkt::Data(&buf[4..n]));
                 buf = &buf[n..];
@@ -87,8 +87,8 @@ pub fn push_flush(out: &mut Vec<u8>) {
     out.extend_from_slice(b"0000");
 }
 
-/// Capacités qui trahissent un josh non durci : git les annonce dès qu'un des trois
-/// réglages `uploadpack.*SHA1InWant` est vrai (`allowAnySHA1InWant` les active toutes deux).
+/// Capabilities indicating an unhardened josh: git advertises them whenever any of the three
+/// `uploadpack.*SHA1InWant` settings is true (`allowAnySHA1InWant` enables both).
 const UNSAFE_CAPS: &[&str] = &["allow-tip-sha1-in-want", "allow-reachable-sha1-in-want"];
 
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
@@ -97,19 +97,19 @@ fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Annonce réécrite pour le client.
+/// Rewritten advertisement for the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertisement {
     pub body: Vec<u8>,
-    /// Identifiant de la vue annoncée sous `refs/heads/<branche>` (`None` : vue vide).
+    /// View commit SHA advertised under `refs/heads/<branch>` (`None`: empty view).
     pub tip: Option<String>,
 }
 
-/// Réécrit l'annonce v0 de l'adresse épinglée `…@<head><filtre>.git` : josh y annonce
-/// `HEAD` et `refs/heads/_<head>` ; le client ne reçoit que `HEAD` (symbolique vers
-/// `refs/heads/<branch>`) et `refs/heads/<branch>`, avec l'identifiant de la vue.
-/// Toute autre référence est retirée. Échoue (fermé) sur une annonce v2, une annonce
-/// mal formée ou une capacité de josh non durci.
+/// Rewrites the v0 advertisement of the pinned URL `…@<head><filter>.git`: josh advertises
+/// `HEAD` and `refs/heads/_<head>`; the client receives only `HEAD` (symref to
+/// `refs/heads/<branch>`) and `refs/heads/<branch>`, with the view commit SHA.
+/// All other refs are stripped. Fails closed on v2 advertisements, malformed packets,
+/// or unhardened josh capabilities.
 pub fn rewrite_advertisement(
     input: &[u8],
     head: &str,
@@ -119,16 +119,16 @@ pub fn rewrite_advertisement(
     let mut it = pkts.into_iter().peekable();
     let mut out = Vec::new();
 
-    // En-tête « smart HTTP » : `# service=git-upload-pack` puis flush.
+    // Smart HTTP header: `# service=git-upload-pack` then flush.
     if let Some(Pkt::Data(d)) = it.peek() {
         if d.starts_with(b"# service=") {
             if *d != b"# service=git-upload-pack\n" {
-                return Err(PktError::Malformed("service inattendu"));
+                return Err(PktError::Malformed("unexpected service"));
             }
             push_data(&mut out, d);
             it.next();
             if it.next() != Some(Pkt::Flush) {
-                return Err(PktError::Malformed("flush attendu après le service"));
+                return Err(PktError::Malformed("expected flush after service"));
             }
             push_flush(&mut out);
         }
@@ -145,7 +145,7 @@ pub fn rewrite_advertisement(
                 break;
             }
             Pkt::Data(d) => d,
-            _ => return Err(PktError::Malformed("paquet spécial dans l'annonce")),
+            _ => return Err(PktError::Malformed("special packet in advertisement")),
         };
         if d.starts_with(b"version ") {
             return Err(PktError::NotV0);
@@ -158,26 +158,26 @@ pub fn rewrite_advertisement(
         };
         if let Some(c) = c {
             if caps.is_some() {
-                return Err(PktError::Malformed("capacités annoncées deux fois"));
+                return Err(PktError::Malformed("capabilities advertised twice"));
             }
             caps = Some(c.to_string());
         } else if caps.is_none() {
-            return Err(PktError::Malformed("première référence sans capacités"));
+            return Err(PktError::Malformed("first ref missing capabilities"));
         }
         let (id, name) = refpart
             .split_once(' ')
-            .ok_or(PktError::Malformed("ligne de référence"))?;
+            .ok_or(PktError::Malformed("ref line"))?;
         if !is_hex40(id) {
-            return Err(PktError::Malformed("identifiant de référence"));
+            return Err(PktError::Malformed("ref object id"));
         }
         if name == pinned_ref {
             tip = Some(id.to_ascii_lowercase());
         }
     }
     if !ended || it.next().is_some() {
-        return Err(PktError::Malformed("fin d'annonce"));
+        return Err(PktError::Malformed("end of advertisement"));
     }
-    let caps = caps.ok_or(PktError::Malformed("annonce sans capacités"))?;
+    let caps = caps.ok_or(PktError::Malformed("advertisement missing capabilities"))?;
     let mut kept: Vec<&str> = Vec::new();
     for c in caps.split(' ').filter(|c| !c.is_empty()) {
         if UNSAFE_CAPS.contains(&c) {
@@ -206,12 +206,12 @@ pub fn rewrite_advertisement(
     Ok(Advertisement { body: out, tip })
 }
 
-/// Demande d'objets (`POST …/git-upload-pack`) lue par la passerelle.
+/// Object request (`POST …/git-upload-pack`) parsed by the gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UploadRequest {
-    /// v0 : identifiants demandés (`want <id>`), en minuscules.
+    /// v0: requested object IDs (`want <id>`), lowercased.
     V0 { wants: Vec<String> },
-    /// Commande v2 (`command=…`) : refusée, la passerelle ne parle que v0.
+    /// v2 command (`command=…`): refused, gateway only speaks v0.
     V2,
 }
 
@@ -227,7 +227,7 @@ pub fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, PktError> {
                 .get(..40)
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .filter(|s| is_hex40(s))
-                .ok_or(PktError::Malformed("ligne want"))?;
+                .ok_or(PktError::Malformed("want line"))?;
             let id = id.to_ascii_lowercase();
             if !wants.contains(&id) {
                 wants.push(id);
@@ -237,7 +237,7 @@ pub fn parse_upload_request(body: &[u8]) -> Result<UploadRequest, PktError> {
     Ok(UploadRequest::V0 { wants })
 }
 
-/// Décode un corps selon son `Content-Encoding` (aucun, `gzip`), sans dépasser `limit`.
+/// Decodes a body according to its `Content-Encoding` (none, `gzip`), up to `limit`.
 pub fn decode_body(body: &[u8], encoding: Option<&str>, limit: usize) -> Result<Vec<u8>, PktError> {
     match encoding.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
         None | Some("") | Some("identity") => {
@@ -258,20 +258,20 @@ pub fn decode_body(body: &[u8], encoding: Option<&str>, limit: usize) -> Result<
             Ok(out)
         }
         Some(other) => Err(PktError::Encoding(format!(
-            "Content-Encoding non pris en charge : {other}"
+            "unsupported Content-Encoding: {other}"
         ))),
     }
 }
 
-// ---- Envoi (receive-pack).
+// ---- Push (receive-pack).
 
-/// Capacités annoncées pour l'envoi. Ni `push-options`, ni `atomic`, ni `push-cert` :
-/// la passerelle ne transmet jamais d'option à josh.
+/// Capabilities advertised for push. Neither `push-options`, `atomic`, nor `push-cert`:
+/// the gateway never forwards push options to josh.
 pub const RECEIVE_CAPS: &str =
     "report-status delete-refs side-band-64k quiet ofs-delta agent=git-acl";
 
-/// Annonce v0 pour `info/refs?service=git-receive-pack` : la seule référence
-/// `refs/heads/<branch>`, à l'identifiant de la vue de l'identité (`None` : vue vide).
+/// v0 advertisement for `info/refs?service=git-receive-pack`: only `refs/heads/<branch>`,
+/// at the identity's view commit SHA (`None`: empty view).
 pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
     let mut out = Vec::new();
     push_data(&mut out, b"# service=git-receive-pack\n");
@@ -290,7 +290,7 @@ pub fn build_receive_advertisement(branch: &str, tip: Option<&str>) -> Vec<u8> {
     out
 }
 
-/// Une commande de mise à jour de référence : `<ancien> <nouveau> <référence>`.
+/// A reference update command: `<old> <new> <ref>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefCommand {
     pub old: String,
@@ -304,17 +304,17 @@ impl RefCommand {
     }
 }
 
-/// Requête d'envoi (`POST …/git-receive-pack`) lue par la passerelle.
+/// Push request (`POST …/git-receive-pack`) parsed by the gateway.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiveRequest<'a> {
     pub commands: Vec<RefCommand>,
-    /// Capacités demandées par le client (sur la première commande).
+    /// Capabilities requested by the client (on the first command).
     pub caps: Vec<String>,
-    /// Vrai si le client envoie des options de push (jamais annoncées : refus).
+    /// True if the client sent push options (never advertised: refused).
     pub push_options: bool,
-    /// Vrai si le client envoie des lignes `shallow` (dépôt superficiel).
+    /// True if the client sent `shallow` lines (shallow clone).
     pub shallow: bool,
-    /// Paquet d'objets qui suit les commandes (vide pour une suppression).
+    /// Packfile following the commands (empty for a deletion).
     pub pack: &'a [u8],
 }
 
@@ -324,27 +324,26 @@ impl ReceiveRequest<'_> {
     }
 }
 
-/// Lit une pkt-line au début de `buf` : (paquet, reste).
+/// Reads one pkt-line from the start of `buf`: `(packet, remainder)`.
 fn next_pkt(buf: &[u8]) -> Result<(Pkt<'_>, &[u8]), PktError> {
     if buf.len() < 4 {
-        return Err(PktError::Malformed("longueur tronquée"));
+        return Err(PktError::Malformed("truncated length"));
     }
     let len = std::str::from_utf8(&buf[..4])
         .ok()
         .and_then(|s| usize::from_str_radix(s, 16).ok())
-        .ok_or(PktError::Malformed("longueur non hexadécimale"))?;
+        .ok_or(PktError::Malformed("non-hex length"))?;
     match len {
         0 => Ok((Pkt::Flush, &buf[4..])),
         1 => Ok((Pkt::Delim, &buf[4..])),
         2 => Ok((Pkt::ResponseEnd, &buf[4..])),
-        3 => Err(PktError::Malformed("longueur 3")),
-        n if buf.len() < n => Err(PktError::Malformed("ligne tronquée")),
+        3 => Err(PktError::Malformed("length 3")),
+        n if buf.len() < n => Err(PktError::Malformed("truncated line")),
         n => Ok((Pkt::Data(&buf[4..n]), &buf[n..])),
     }
 }
 
-/// Découpe une requête d'envoi : commandes jusqu'au premier flush, options de push
-/// éventuelles, puis le paquet d'objets brut.
+/// Parses a push request: commands up to the first flush, optional push options, then raw pack.
 pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError> {
     let mut rest = body;
     let mut commands = Vec::new();
@@ -356,19 +355,19 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
         let d = match pkt {
             Pkt::Flush => break,
             Pkt::Data(d) => d,
-            _ => return Err(PktError::Malformed("paquet spécial dans les commandes")),
+            _ => return Err(PktError::Malformed("special packet in commands")),
         };
         let line = std::str::from_utf8(d).map_err(|_| PktError::Malformed("non UTF-8"))?;
         let line = line.strip_suffix('\n').unwrap_or(line);
         if let Some(id) = line.strip_prefix("shallow ") {
             if !is_hex40(id) {
-                return Err(PktError::Malformed("ligne shallow"));
+                return Err(PktError::Malformed("shallow line"));
             }
             shallow = true;
             continue;
         }
         if line.starts_with("push-cert") {
-            return Err(PktError::Malformed("certificat de push non pris en charge"));
+            return Err(PktError::Malformed("push certificate not supported"));
         }
         let (cmd, c) = match line.split_once('\0') {
             Some((cmd, c)) => (cmd, Some(c)),
@@ -376,7 +375,7 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
         };
         if let Some(c) = c {
             if !commands.is_empty() {
-                return Err(PktError::Malformed("capacités après la première commande"));
+                return Err(PktError::Malformed("capabilities after first command"));
             }
             caps = c
                 .split(' ')
@@ -387,7 +386,7 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
         let mut parts = cmd.splitn(3, ' ');
         let (old, new, name) = match (parts.next(), parts.next(), parts.next()) {
             (Some(o), Some(n), Some(r)) if is_hex40(o) && is_hex40(n) && !r.is_empty() => (o, n, r),
-            _ => return Err(PktError::Malformed("commande de mise à jour")),
+            _ => return Err(PktError::Malformed("ref update command")),
         };
         commands.push(RefCommand {
             old: old.to_ascii_lowercase(),
@@ -396,11 +395,11 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
         });
     }
     if commands.is_empty() {
-        return Err(PktError::Malformed("aucune commande"));
+        return Err(PktError::Malformed("no commands"));
     }
     let push_options = caps.iter().any(|c| c == "push-options");
     if push_options {
-        // Les options suivent les commandes jusqu'au flush suivant ; jamais lues ni relayées.
+        // Push options follow commands until the next flush; never read or forwarded.
         loop {
             let (pkt, r) = next_pkt(rest)?;
             rest = r;
@@ -418,12 +417,12 @@ pub fn parse_receive_request(body: &[u8]) -> Result<ReceiveRequest<'_>, PktError
     })
 }
 
-/// Taille maximale d'une donnée dans un paquet de bande (side-band-64k).
+/// Maximum data payload in a side-band packet (side-band-64k).
 const SIDEBAND_MAX: usize = 65520 - 5;
 
-/// Résultat d'un envoi pour le client : messages (bande 2) puis rapport `unpack ok` et
-/// `ok`/`ng` par référence (bande 1) si le client a demandé `side-band-64k` ; sinon le
-/// rapport seul (les messages ne peuvent pas être transmis).
+/// Push response for the client: messages (band 2) then `unpack ok` and per-ref `ok`/`ng`
+/// status report (band 1) if the client requested `side-band-64k`; otherwise status report
+/// alone (messages cannot be sent).
 pub fn receive_result(
     sideband: bool,
     report_status: bool,
@@ -487,7 +486,7 @@ mod tests {
         out
     }
 
-    /// Annonce v0 réelle de josh r26.08.28 durci sur `…@<H><filtre>.git`.
+    /// Real v0 advertisement from hardened josh r26.08.28 on `…@<H><filter>.git`.
     fn josh_pinned(extra_caps: &str, extra_refs: &[&str]) -> Vec<u8> {
         let first = format!("{V} HEAD\0{CAPS}{extra_caps} symref=HEAD:refs/heads/_{H}\n");
         let pinned = format!("{V} refs/heads/_{H}\n");
@@ -561,7 +560,7 @@ mod tests {
 
     #[test]
     fn advertisement_ignores_other_pins() {
-        // Une référence épinglée sur un autre commit n'est jamais annoncée.
+        // A ref pinned to another commit is never advertised.
         let other = "1111111111111111111111111111111111111111";
         let first = format!("{V} HEAD\0{CAPS}\n");
         let wrong = format!("{V} refs/heads/_{other}\n");
@@ -660,7 +659,7 @@ mod tests {
 
     #[test]
     fn upload_request_v2_detected() {
-        // Ce qu'enverrait un client v2 (ls-refs avec ref-prefix) : jamais relayé.
+        // What a v2 client would send (ls-refs with ref-prefix): never relayed.
         let mut b = Vec::new();
         push_data(&mut b, b"command=ls-refs\n");
         push_data(&mut b, b"agent=git/2.55.0\n");
@@ -689,7 +688,7 @@ mod tests {
         assert_eq!(decode_body(&plain, None, 3), Err(PktError::TooLarge));
     }
 
-    // ---- Envoi.
+    // ---- Push.
 
     const O: &str = "1111111111111111111111111111111111111111";
     const N: &str = "2222222222222222222222222222222222222222";
@@ -727,7 +726,7 @@ mod tests {
         assert!(!r.push_options && !r.shallow);
         assert_eq!(r.pack, b"PACK\x00\x00\x00\x02rest");
 
-        // Deux commandes, dont une suppression ; pas de paquet.
+        // Two commands, including a deletion; no packfile.
         let first = format!("{O} {N} refs/heads/main\0report-status\n");
         let second = format!("{O} {ZERO_ID} refs/heads/essai\n");
         let body = pkts(&[Some(&first), Some(&second), None]);
@@ -770,16 +769,15 @@ mod tests {
     fn receive_result_with_and_without_sideband() {
         let refs = vec![(
             "refs/heads/main".to_string(),
-            Err("refusé par git-acl".to_string()),
+            Err("denied by git-acl".to_string()),
         )];
         let msgs = vec![
-            "git-acl: refusé : dev/x : non-autorise : écriture non autorisée sur ce chemin"
-                .to_string(),
+            "git-acl: denied: dev/x: unauthorized: write not allowed on this path".to_string(),
         ];
         let plain = receive_result(false, true, &msgs, &refs);
         assert_eq!(
             refs_of(&plain),
-            vec!["unpack ok\n", "ng refs/heads/main refusé par git-acl\n"]
+            vec!["unpack ok\n", "ng refs/heads/main denied by git-acl\n"]
         );
         let sb = receive_result(true, true, &msgs, &refs);
         let p = parse(&sb).unwrap();

@@ -1,11 +1,11 @@
 version: 2
-# Dossier caché : seuls etienne (et les super-admins) le voient…
+# Hidden folder: only etienne (and super-admins) see it…
 inherit: false
 grants:
   "etienne": admin
 
 files:
-  # …sauf cette annonce, partagée seule avec les managers (cas « élargi »).
+  # …except this announcement, shared alone with managers ("widened" case).
   "annonce-reorg.md":
     grants:
       "@managers": read

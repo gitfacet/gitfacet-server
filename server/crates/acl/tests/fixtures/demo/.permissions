@@ -1,5 +1,5 @@
 version: 2
-# Racine du brain : tout le monde lit, la skill Company Brain est partagée.
+# Root of the brain: everyone reads, the Company Brain skill is shared.
 grants:
   "@all": read
   "etienne": admin

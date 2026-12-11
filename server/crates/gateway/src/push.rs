@@ -1,29 +1,29 @@
-//! Envoi (push) : contrôle complet par la passerelle, puis écriture par josh.
+//! Push handling: full validation by the gateway, then upstream write through josh.
 //!
-//! `GET info/refs?service=git-receive-pack` annonce la seule branche servie, à l'identifiant de
-//! la vue de l'identité au commit H (sans options de push). `POST git-receive-pack` :
+//! `GET info/refs?service=git-receive-pack` advertises only the served branch at the
+//! identity's view commit SHA for commit H (without push options). `POST git-receive-pack`:
 //!
-//! 1. taille, lecture des commandes ; refus des options de push, de toute référence autre que
-//!    la branche servie et de sa suppression (`branche`) ;
-//! 2. lecture de H, des règles de H, de la vue de l'identité à H, de tous les chemins amont à H
-//!    et des fichiers de droits de H ;
-//! 3. dépôt nu temporaire (`state_dir/pushes/`, mode 0700, supprimé à la fin) ;
-//! 4. récupération de la vue épinglée sur H (base V) ;
-//! 5. ancien identifiant annoncé par le client = V, sinon `avance-rapide` ;
-//! 6. lecture du paquet reçu (`git index-pack`) ;
-//! 7. le nouveau commit descend de V (`avance-rapide`), un seul parent par commit (`fusion`) ;
-//! 8. changements de chaque nouveau commit, du plus ancien au plus récent, contrôlés par
-//!    `acl::push_policy::check_push` (tout ou rien) ;
-//! 9. écriture : chaque commit est rejoué sur l'arbre complet de H (mêmes auteur, dates et
-//!    message ; premier parent H), puis transmis à josh par son adresse sans filtre épinglée sur
-//!    H, identifiants de service passés par l'environnement, jamais d'option de push. L'amont
-//!    n'accepte qu'une avance rapide : si `main` a bougé depuis H, rien n'est écrit. (Poussé dans
-//!    la vue filtrée, josh rattacherait le commit au plus ancien commit amont de même vue, et
-//!    tout push suivant un commit invisible pour l'identité échouerait.)
-//! 10. relecture de la tête : succès si le commit poussé est la vue de l'identité à la nouvelle
-//!     tête ; sinon `amont` (jamais le message de josh ou de l'amont), avec une explication
-//!     choisie par `acl::push_policy::classify_upstream_failure` (#23) : conflit, droits du jeton
-//!     de service, règle de l'amont ou cause inconnue.
+//! 1. size check, command parsing; refuse push options, any ref other than the served branch,
+//!    and branch deletion (`branch`);
+//! 2. read H, rules at H, identity's view at H, all upstream paths at H, and permission files
+//!    at H;
+//! 3. temporary bare repo (`state_dir/pushes/`, mode 0700, removed on completion);
+//! 4. fetch the pinned view at H (base V);
+//! 5. client's old SHA == V, otherwise `fast-forward`;
+//! 6. unpack received packfile (`git index-pack`);
+//! 7. new commit descends from V (`fast-forward`), single parent per commit (`merge`);
+//! 8. per-commit changes, oldest to newest, checked by `acl::push_policy::check_push`
+//!    (all-or-nothing);
+//! 9. write: each commit is replayed onto H's full tree (same author, dates, and message;
+//!    first parent H), then pushed to josh via its unfiltered URL pinned at H, service
+//!    credentials passed via environment, never any push option. Upstream only accepts a
+//!    fast-forward: if `main` moved since H, nothing is written. (Pushing into the filtered
+//!    view would cause josh to attach the commit to the oldest upstream commit with the same
+//!    view, breaking every push after a commit invisible to the identity.)
+//! 10. re-read tip: succeed if the pushed commit matches the identity's view at the new tip;
+//!     otherwise `upstream` (never josh's or upstream's raw message), with an explanation
+//!     chosen by `acl::push_policy::classify_upstream_failure` (#23): conflict, service-token
+//!     permissions, upstream rule, or unknown cause.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,13 +48,13 @@ use tokio::process::Command;
 use crate::pktline;
 use crate::proxy::{bad_gateway, no_store, text, App};
 
-/// Filtre josh neutre : le dépôt amont tel quel.
+/// Identity josh filter: the upstream repository as-is.
 const UNFILTERED: &str = ":/";
 const ZERO_ID: &str = "0000000000000000000000000000000000000000";
-/// Marge pour les commandes au-delà de la taille maximale du paquet.
+/// Slack for ref commands beyond the maximum packfile size.
 const COMMANDS_SLACK: usize = 1 << 20;
-/// Motif de `ng` affiché par git (`! [remote rejected] main -> main (…)`).
-const NG_REASON: &str = "refusé par git-acl";
+/// `ng` reason displayed by git (`! [remote rejected] main -> main (…)`).
+const NG_REASON: &str = "denied by git-acl";
 
 impl<T, I, P, J> App<T, I, P, J>
 where
@@ -77,7 +77,7 @@ where
             Ok(a) => a,
             Err(r) => return r,
         };
-        tracing::info!(%user, tenant = %s.tenant.id, %head, rest = %"info/refs", "push : annonce");
+        tracing::info!(%user, tenant = %s.tenant.id, %head, rest = %"info/refs", "push: advertise");
         no_store(
             Response::builder()
                 .status(StatusCode::OK)
@@ -108,14 +108,14 @@ where
             .max_push_bytes
             .saturating_add(COMMANDS_SLACK as u64);
         let (parts, body) = req.into_parts();
-        // (a) Taille annoncée, avant toute lecture.
+        // (a) Declared size, before reading any bytes.
         let declared = parts
             .headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
         if declared.is_some_and(|n| n > limit) {
-            tracing::info!(%user, "push trop gros (taille annoncée)");
+            tracing::info!(%user, "push too large (declared Content-Length)");
             return too_big(&branch_ref);
         }
         let gzip = match parts
@@ -126,9 +126,9 @@ where
         {
             None | Some("") | Some("identity") => false,
             Some("gzip") | Some("x-gzip") => true,
-            Some(_) => return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible"),
+            Some(_) => return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request"),
         };
-        // (b) Droits d'écriture à H, avant de lire le corps.
+        // (b) Write permission at H, before reading the body.
         let head = match app.current_head(s).await {
             Ok(h) => h,
             Err(r) => return r,
@@ -137,12 +137,12 @@ where
             Ok(acl) => acl.may_write_somewhere(user),
             Err(e) => return app.rules_failure(s, user, &e).await,
         };
-        // (c) Permis de traitement, sans attente.
+        // (c) Processing permit, non-blocking.
         let Some(_permit) = app.limits.try_push() else {
-            tracing::info!(%user, "push refusé : trop de pushs en cours");
+            tracing::info!(%user, "push refused: too many concurrent pushes");
             let mut r = text(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "git-acl : trop de pushs en cours, réessayez",
+                "git-acl: too many pushes in progress, try again",
             );
             r.headers_mut()
                 .insert(header::RETRY_AFTER, "5".parse().unwrap());
@@ -151,7 +151,7 @@ where
         let work = match Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await {
             Ok(w) => w,
             Err(e) => {
-                tracing::error!(%user, "push impossible : {e:#}");
+                tracing::error!(%user, "push failed: {e:#}");
                 return bad_gateway();
             }
         };
@@ -163,23 +163,23 @@ where
         let refuse_no_write = |branch_ref: &str| {
             text(
                 StatusCode::FORBIDDEN,
-                &Refusal::new(branch_ref, Code::NonAutorise).line(),
+                &Refusal::new(branch_ref, Code::Unauthorized).line(),
             )
         };
         let raw_path = work.dir.join("incoming");
         match read_body_to_file(body, &raw_path, cap).await {
             Ok(()) => {}
             Err(BodyError::TooBig) if !may_write => {
-                tracing::info!(%user, "push refusé : aucun droit d'écriture (corps non lu)");
+                tracing::info!(%user, "push refused: no write permission (body not read)");
                 return refuse_no_write(&branch_ref);
             }
             Err(BodyError::TooBig) => {
-                tracing::info!(%user, "push trop gros");
+                tracing::info!(%user, "push too large");
                 return too_big(&branch_ref);
             }
             Err(BodyError::Io(e)) => {
-                tracing::info!(%user, "push interrompu : {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+                tracing::info!(%user, "push interrupted: {e}");
+                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         }
         let plain_path = if gzip {
@@ -190,11 +190,11 @@ where
                 Ok(Err(BodyError::TooBig)) if !may_write => return refuse_no_write(&branch_ref),
                 Ok(Err(BodyError::TooBig)) => return too_big(&branch_ref),
                 Ok(Err(BodyError::Io(e))) => {
-                    tracing::info!(%user, "push illisible : {e}");
-                    return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+                    tracing::info!(%user, "unreadable push: {e}");
+                    return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
                 }
                 Err(e) => {
-                    tracing::error!(%user, "décompression impossible : {e}");
+                    tracing::error!(%user, "decompression failed: {e}");
                     return bad_gateway();
                 }
             }
@@ -206,19 +206,19 @@ where
         let total = match std::fs::metadata(&plain_path) {
             Ok(m) => m.len(),
             Err(e) => {
-                tracing::error!(%user, "corps du push illisible : {e}");
+                tracing::error!(%user, "push body unreadable: {e}");
                 return bad_gateway();
             }
         };
         let head_bytes = match read_head(&plain_path, COMMANDS_SLACK) {
             Ok(b) => b,
             Err(e) => {
-                tracing::error!(%user, "corps du push illisible : {e}");
+                tracing::error!(%user, "push body unreadable: {e}");
                 return bad_gateway();
             }
         };
         if head_bytes.as_slice() == b"0000" && total == 4 {
-            // Sonde de git avant un gros envoi (corps « 0000 ») : vérifie seulement l'accès.
+            // Git pre-flight probe before a large push ("0000" body): checks access only.
             return no_store(
                 Response::builder()
                     .status(StatusCode::OK)
@@ -233,8 +233,8 @@ where
         let request = match pktline::parse_receive_request(&head_bytes) {
             Ok(r) => r,
             Err(e) => {
-                tracing::info!(%user, "push illisible : {e}");
-                return text(StatusCode::BAD_REQUEST, "git-acl : demande illisible");
+                tracing::info!(%user, "unreadable push: {e}");
+                return text(StatusCode::BAD_REQUEST, "git-acl: unreadable request");
             }
         };
         let offset = (head_bytes.len() - request.pack.len()) as u64;
@@ -252,51 +252,51 @@ where
             let refs: Vec<Refusal> = request
                 .commands
                 .iter()
-                .map(|c| Refusal::new(c.name.clone(), Code::PushTropGros))
+                .map(|c| Refusal::new(c.name.clone(), Code::PushTooLarge))
                 .collect();
             return outcome.respond(&refs);
         }
 
-        // 1. Commandes.
+        // 1. Commands.
         let mut refusals = Vec::new();
         for c in &request.commands {
             if request.push_options || c.name != branch_ref || c.is_delete() {
-                refusals.push(Refusal::new(c.name.clone(), Code::Branche));
+                refusals.push(Refusal::new(c.name.clone(), Code::Branch));
             }
         }
         if request.shallow && refusals.is_empty() {
-            refusals.push(Refusal::new(branch_ref.clone(), Code::AvanceRapide));
+            refusals.push(Refusal::new(branch_ref.clone(), Code::FastForward));
         }
         if !refusals.is_empty() {
-            tracing::info!(%user, "push refusé : {}", codes(&refusals));
+            tracing::info!(%user, "push refused: {}", codes(&refusals));
             return outcome.respond(&refusals);
         }
         let command = request.commands[0].clone();
         if request.commands.len() != 1 {
-            // Deux commandes sur la même référence.
-            return outcome.respond(&[Refusal::new(branch_ref, Code::Branche)]);
+            // Two commands targeting the same ref.
+            return outcome.respond(&[Refusal::new(branch_ref, Code::Branch)]);
         }
-        // Limite par espace de travail et identité (SEC-10, SEC-15), comptée avant tout travail git.
+        // Per-workspace and per-identity rate limit (SEC-10, SEC-15), checked before git work.
         if !app
             .limits
             .allow_push(&format!("{}\u{0}{user}", s.tenant.id))
         {
-            tracing::info!(%user, "push refusé : limite de débit");
-            return outcome.respond(&[Refusal::with(branch_ref, Code::Debit, TOO_MANY)]);
+            tracing::info!(%user, "push refused: rate limit");
+            return outcome.respond(&[Refusal::with(branch_ref, Code::RateLimit, TOO_MANY)]);
         }
 
         match app.run_push(s, user, &command, work, &pack).await {
             Ok(Verdict::Accepted { head, new }) => {
-                tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepté");
+                tracing::info!(%user, tenant = %s.tenant.id, base = %head, commit = %new, "push accepted");
                 outcome.respond(&[])
             }
             Ok(Verdict::Refused(r)) => {
-                tracing::info!(%user, "push refusé : {}", codes(&r));
+                tracing::info!(%user, "push refused: {}", codes(&r));
                 outcome.respond(&r)
             }
             Ok(Verdict::Http(resp)) => resp,
             Err(e) => {
-                tracing::error!(%user, "push impossible : {e:#}");
+                tracing::error!(%user, "push failed: {e:#}");
                 bad_gateway()
             }
         }
@@ -319,7 +319,7 @@ where
             )]))
         };
 
-        // 2. Commit de base H, règles, vue, chemins amont, fichiers de droits.
+        // 2. Base commit H, rules, view, upstream paths, permission files.
         let head = match app.current_head(s).await {
             Ok(h) => h,
             Err(r) => return Ok(Verdict::Http(r)),
@@ -341,11 +341,11 @@ where
             Err(e) => return Ok(Verdict::Http(app.rules_failure(s, user, &e).await)),
         };
 
-        // 3. Dépôt temporaire (créé avant la lecture du corps) : vue de l'identité et objets
-        // poussés seulement, jamais H non filtré.
+        // 3. Temporary repo (created before reading body): identity's view and pushed objects
+        // only, never unfiltered H.
         let pinned = git_url(&s.pinned_url(&head, &filter));
 
-        // 4. Vue de l'identité à H.
+        // 4. Identity's view at H.
         let adv = match app.pinned_advertisement(s, user, &head, &filter).await {
             Ok(a) => a,
             Err(r) => return Ok(Verdict::Http(r)),
@@ -362,21 +362,21 @@ where
                 &refspec,
             ])
             .await
-            .context("récupération de la vue épinglée")?;
+            .context("fetching pinned view")?;
             let got = work.run(&["rev-parse", "refs/heads/base"]).await?;
             if got.trim() != v {
-                bail!("vue récupérée {} différente de l'annonce {v}", got.trim());
+                bail!("fetched view {} differs from advertisement {v}", got.trim());
             }
         }
 
-        // 5. Ancien identifiant = vue à H.
+        // 5. Old SHA == view at H.
         let expected_old = base.clone().unwrap_or_else(|| ZERO_ID.to_string());
         if cmd.old != expected_old {
-            return refuse(Code::AvanceRapide);
+            return refuse(Code::FastForward);
         }
 
-        // 6. Paquet reçu : objets valides (`--strict`), taille bornée, puis tout ce que le nouveau
-        // commit référence doit être présent (SEC-03).
+        // 6. Received packfile: valid objects (`--strict`), bounded size, and everything
+        // referenced by the new commit must be present (SEC-03).
         let bad_pack = || {
             Ok(Verdict::Refused(vec![Refusal::with(
                 branch_ref.clone(),
@@ -386,22 +386,22 @@ where
         };
         if pack.len > 0 {
             if let Err(e) = work.index_pack(pack, app.gw.cfg.max_push_bytes).await {
-                tracing::info!(%user, "paquet refusé : {e:#}");
+                tracing::info!(%user, "pack rejected: {e:#}");
                 return bad_pack();
             }
         }
         if work.object_type(&cmd.new).await.as_deref() != Some("commit") {
-            return refuse(Code::AvanceRapide);
+            return refuse(Code::FastForward);
         }
         if !work.is_complete(&cmd.new, base.as_deref()).await? {
-            tracing::info!(%user, "paquet refusé : objets manquants");
+            tracing::info!(%user, "pack rejected: missing objects");
             return bad_pack();
         }
 
-        // 7. Descendance et historique linéaire.
+        // 7. Ancestry and linear history.
         if let Some(v) = &base {
             if !work.is_ancestor(v, &cmd.new).await? {
-                return refuse(Code::AvanceRapide);
+                return refuse(Code::FastForward);
             }
         }
         let mut list = vec![
@@ -420,20 +420,20 @@ where
         let mut commits: Vec<(String, Option<String>)> = Vec::new();
         for (i, line) in listing.lines().enumerate() {
             let mut ids = line.split(' ');
-            let id = ids.next().context("rev-list vide")?.to_string();
+            let id = ids.next().context("empty rev-list")?.to_string();
             let parents: Vec<&str> = ids.collect();
             match parents.len() {
                 1 => commits.push((id, Some(parents[0].to_string()))),
                 0 if base.is_none() && i == 0 => commits.push((id, None)),
-                _ => return refuse(Code::Fusion),
+                _ => return refuse(Code::Merge),
             }
         }
         if commits.is_empty() {
-            // Rien de nouveau : le client annonce déjà la vue.
-            return refuse(Code::AvanceRapide);
+            // Nothing new: client already advertises the view.
+            return refuse(Code::FastForward);
         }
 
-        // 8. Changements, contrôle tout ou rien.
+        // 8. Changes, all-or-nothing validation.
         let mut pushed = Vec::with_capacity(commits.len());
         for (id, parent) in &commits {
             pushed.push(PushCommit {
@@ -453,9 +453,9 @@ where
             return Ok(Verdict::Refused(refusals));
         }
 
-        // 9. Rejeu sur H dans un second dépôt (SEC-03) : H non filtré n'entre jamais dans le
-        // premier. Garde-fou : chaque objet rejoué est présent dans le premier dépôt (vue de
-        // l'identité + objets poussés, complet d'après l'étape 6).
+        // 9. Replay onto H in a second repo (SEC-03): unfiltered H never enters the first.
+        // Guardrail: every replayed object exists in the first repo (identity's view + pushed
+        // objects, complete per step 6).
         let replayed: Vec<&str> = pushed
             .iter()
             .flat_map(|c| &c.changes)
@@ -464,15 +464,15 @@ where
             .map(|e| e.oid.as_str())
             .collect();
         if !work.all_present(&replayed).await? {
-            bail!("objet rejoué absent du dépôt du push : rien n'est écrit");
+            bail!("replayed object missing from push repo: nothing written");
         }
         let replay = Work::new(&app.gw.cfg.state_dir, upstream_secret(s)).await?;
         replay.borrow_objects_of(&work)?;
-        // Le premier dépôt reste en vie : le second emprunte ses objets.
+        // Keep the first repo alive: the second borrows its objects.
         let _first = work;
         let work = replay;
         let upstream = git_url(&s.pinned_url(&head, UNFILTERED));
-        let refspec = format!("+refs/heads/_{head}:refs/heads/amont");
+        let refspec = format!("+refs/heads/_{head}:refs/heads/upstream");
         work.run(&[
             "fetch",
             "--quiet",
@@ -483,28 +483,28 @@ where
             &refspec,
         ])
         .await
-        .context("récupération de H")?;
+        .context("fetching H")?;
         let tip = work.replay_on(&head, &pushed).await?;
         let target = format!("{tip}:refs/heads/{}", s.tenant.branch);
-        // Sortie d'erreur complète (classement #23), jamais transmise au client.
+        // Full stderr (classification #23), never sent to the client.
         let written = work
             .output(&["push", "--quiet", "--no-verify", &upstream, &target])
             .await?;
         let stderr = String::from_utf8_lossy(&written.stderr).into_owned();
         if !written.status.success() {
-            // Au journal d'information, seulement les codes HTTP rapportés par josh : le corps de
-            // la réponse de l'amont est un texte libre (T-FUITE-04, SEC-25).
-            tracing::warn!(%user, tenant = %s.tenant.id, %head, "écriture refusée par josh : {}", upstream_summary(&stderr));
+            // At info level, only HTTP status codes reported by josh: the upstream response body
+            // is free-form text (T-FUITE-04, SEC-25).
+            tracing::warn!(%user, tenant = %s.tenant.id, %head, "write rejected by josh: {}", upstream_summary(&stderr));
         }
 
-        // 10. Relecture de la tête.
+        // 10. Re-read tip.
         let after = match app.gw.policy.head(s).await {
             Ok(h) => h,
             Err(e) => {
-                tracing::error!(%user, tenant = %s.tenant.id, "tête illisible après l'écriture : {e}");
+                tracing::error!(%user, tenant = %s.tenant.id, "tip unreadable after write: {e}");
                 return Ok(Verdict::Refused(vec![Refusal::new(
                     branch_ref,
-                    Code::Amont,
+                    Code::Upstream,
                 )]));
             }
         };
@@ -515,7 +515,7 @@ where
                     Err(_) => None,
                 };
                 if after != tip {
-                    tracing::warn!(%user, base = %head, %after, %tip, "tête amont différente du commit rejoué");
+                    tracing::warn!(%user, base = %head, %after, %tip, "upstream tip differs from replayed commit");
                 }
                 if view_after.and_then(|a| a.tip).as_deref() == Some(cmd.new.as_str()) {
                     return Ok(Verdict::Accepted {
@@ -526,48 +526,48 @@ where
             }
             tracing::error!(
                 %user, base = %head, %after, commit = %cmd.new,
-                "ALERTE : écriture acceptée par josh mais le commit poussé n'est pas la vue à la nouvelle tête"
+                "ALERT: write accepted by josh but pushed commit does not match the view at the new tip"
             );
             return Ok(Verdict::Refused(vec![Refusal::new(
                 branch_ref,
-                Code::Amont,
+                Code::Upstream,
             )]));
         }
-        // Échec de l'écriture : cause classée (#23), une seule ligne fixe pour le client.
+        // Write failure: classified cause (#23), single fixed line for the client.
         let failure = classify_upstream_failure(&stderr, after != head);
         let cause = failure.cause();
         match failure {
             UpstreamFailure::Denied => {
                 tracing::error!(
                     %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
-                    "ALERTE configuration amont : le jeton de service ne peut pas écrire dans le dépôt amont"
+                    "ALERT upstream configuration: service token cannot write to upstream repository"
                 );
                 app.gw.tenants.upstream_denied(&s.tenant).await;
             }
             _ => tracing::warn!(
                 %user, tenant = %s.tenant.id, repo = %s.tenant.repo, cause,
-                "écriture refusée par l'amont"
+                "write rejected by upstream"
             ),
         }
         tracing::debug!(
             tenant = %s.tenant.id, cause,
-            "sortie de git push : {}",
+            "git push output: {}",
             mask_credentials(&stderr)
         );
         Ok(Verdict::Refused(vec![Refusal::with(
             branch_ref,
-            Code::Amont,
+            Code::Upstream,
             failure.explanation(),
         )]))
     }
 }
 
-/// Accès amont de la session, en valeur secrète (jamais dans les arguments de git).
+/// Session upstream access as a secret value (never passed in git CLI arguments).
 fn upstream_secret(s: &RepoSession) -> Option<Secret> {
     s.upstream.authorization.clone().map(Secret::new)
 }
 
-/// Réponse d'un envoi lu : rapport par référence, messages en bande 2.
+/// Response for a parsed push: per-ref status report, messages on band 2.
 struct Outcome {
     sideband: bool,
     report: bool,
@@ -607,20 +607,20 @@ impl Outcome {
     }
 }
 
-/// Délai d'inactivité maximal entre deux blocs du corps d'un push.
+/// Maximum idle delay between chunks of a push body.
 const BODY_IDLE: Duration = Duration::from_secs(30);
-/// Débit minimal moyen d'un corps de push après [`BODY_IDLE`] (connexions lentes, SEC-05).
+/// Minimum average throughput of a push body after [`BODY_IDLE`] (slowloris protection, SEC-05).
 const MIN_BODY_RATE: u64 = 1024;
-/// Corps lu au plus pour une identité sans aucun droit d'écriture : de quoi rendre le motif
-/// par chemin d'un petit push, jamais une bombe de décompression (SEC-04).
+/// Maximum body read for an identity with no write rights: enough to return per-path refusals
+/// for a small push, never a decompression bomb (SEC-04).
 const NO_WRITE_BODY_CAP: u64 = 4 << 20;
-/// Refus unique d'un paquet invalide ou incomplet (SEC-03) : même message quel que soit
-/// l'objet manquant, sans identifiant.
-const BAD_PACK: &str = "paquet incomplet ou objet Git invalide";
-const TOO_MANY: &str = "trop de pushs, réessayez dans une minute";
+/// Single refusal message for an invalid or incomplete pack (SEC-03): same message regardless
+/// of which object is missing, without any object ID.
+const BAD_PACK: &str = "incomplete pack or invalid Git object";
+const TOO_MANY: &str = "too many pushes, retry in one minute";
 
-/// Résumé journalisable d'un refus d'écriture : les lignes « response status » que josh ajoute,
-/// sans le corps de la réponse de l'amont (texte libre, éventuellement sensible).
+/// Log-safe summary of an upstream write refusal: only the "response status" lines added by
+/// josh, without the upstream response body (free-form, potentially sensitive text).
 fn upstream_summary(err: &str) -> String {
     let statuses: Vec<&str> = err
         .lines()
@@ -630,13 +630,13 @@ fn upstream_summary(err: &str) -> String {
         })
         .collect();
     if statuses.is_empty() {
-        "git push a échoué (détail de l'amont non journalisé)".to_string()
+        "git push failed (upstream detail not logged)".to_string()
     } else {
-        format!("statut amont {}", statuses.join(", "))
+        format!("upstream status {}", statuses.join(", "))
     }
 }
 
-/// Paquet reçu, dans un fichier du dépôt temporaire.
+/// Received packfile, stored in a file inside the temporary repo.
 struct PackFile {
     path: PathBuf,
     offset: u64,
@@ -657,8 +657,8 @@ enum BodyError {
     Io(String),
 }
 
-/// Corps lu en flux vers `path` (0600), au plus `cap` octets ; coupé après [`BODY_IDLE`] sans
-/// données ou si le débit moyen tombe sous [`MIN_BODY_RATE`].
+/// Streams body into `path` (0600), up to `cap` bytes; aborts after [`BODY_IDLE`] with no
+/// data or if average rate drops below [`MIN_BODY_RATE`].
 async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), BodyError> {
     use http_body_util::BodyExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -674,7 +674,7 @@ async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), Body
     let mut written: u64 = 0;
     loop {
         let frame = match tokio::time::timeout(BODY_IDLE, body.frame()).await {
-            Err(_) => return Err(BodyError::Io("corps inactif".into())),
+            Err(_) => return Err(BodyError::Io("idle body".into())),
             Ok(None) => break,
             Ok(Some(Err(e))) => return Err(BodyError::Io(e.to_string())),
             Ok(Some(Ok(f))) => f,
@@ -691,7 +691,7 @@ async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), Body
             .map_err(|e| BodyError::Io(e.to_string()))?;
         let elapsed = started.elapsed();
         if elapsed > BODY_IDLE && written < MIN_BODY_RATE * elapsed.as_secs() {
-            return Err(BodyError::Io("corps trop lent".into()));
+            return Err(BodyError::Io("body too slow".into()));
         }
     }
     file.flush()
@@ -700,7 +700,7 @@ async fn read_body_to_file(body: Body, path: &Path, cap: u64) -> Result<(), Body
     Ok(())
 }
 
-/// Décompression gzip en flux de `src` vers `dst`, au plus `cap` octets décompressés.
+/// Streaming gzip decompression from `src` to `dst`, up to `cap` uncompressed bytes.
 fn gunzip_file(src: &Path, dst: &Path, cap: u64) -> Result<(), BodyError> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -720,7 +720,7 @@ fn gunzip_file(src: &Path, dst: &Path, cap: u64) -> Result<(), BodyError> {
     Ok(())
 }
 
-/// Début du fichier (commandes du push), au plus `max` octets.
+/// Head of the file (push commands), up to `max` bytes.
 fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut buf = Vec::new();
@@ -733,14 +733,14 @@ fn read_head(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
 fn codes(r: &[Refusal]) -> String {
     let mut c: Vec<&str> = r.iter().map(|r| r.code.as_str()).collect();
     c.dedup();
-    format!("{} motif(s) : {}", r.len(), c.join(", "))
+    format!("{} reason(s): {}", r.len(), c.join(", "))
 }
 
 fn too_big(branch_ref: &str) -> Response<Body> {
-    // Corps non lu en entier : pas de rapport possible, le client affiche la ligne d'erreur.
+    // Body not read in full: no status report possible, client displays the error line.
     text(
         StatusCode::PAYLOAD_TOO_LARGE,
-        &Refusal::new(branch_ref, Code::PushTropGros).line(),
+        &Refusal::new(branch_ref, Code::PushTooLarge).line(),
     )
 }
 
@@ -750,9 +750,9 @@ enum Verdict {
     Http(Response<Body>),
 }
 
-/// Adresse pour la ligne de commande de git : les caractères du filtre que curl refuse dans une
-/// URL (guillemets, chevrons, espaces…) sont encodés en `%XX`, comme le fait le client HTTP de
-/// la passerelle pour les autres requêtes ; josh les décode.
+/// URL for the git command line: filter characters that curl rejects in URLs (quotes, angle
+/// brackets, spaces…) are percent-encoded as `%XX`, just like the gateway's HTTP client does
+/// for other requests; josh decodes them.
 fn git_url(url: &str) -> String {
     let mut out = String::with_capacity(url.len());
     for c in url.chars() {
@@ -777,7 +777,7 @@ fn git_url(url: &str) -> String {
 
 static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Dépôt nu temporaire d'un push, supprimé à la fin.
+/// Temporary bare repository for a push, removed on drop.
 struct Work {
     dir: PathBuf,
     upstream_auth: Option<Secret>,
@@ -807,24 +807,24 @@ impl Work {
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
-            .with_context(|| format!("création de {}", dir.display()))?;
+            .with_context(|| format!("creating {}", dir.display()))?;
         let work = Work { dir, upstream_auth };
         work.run(&["init", "--bare", "--quiet"]).await?;
         Ok(work)
     }
 
-    /// `git` isolé (gitcmd) : environnement vidé, aucune configuration globale ou système,
-    /// identifiants de service par l'environnement, jamais dans les arguments.
+    /// Isolated `git` (gitcmd): cleared environment, no global/system config, service
+    /// credentials via environment, never in arguments.
     fn git(&self) -> Command {
         gitcmd::git_command(&self.dir, self.upstream_auth.as_ref())
     }
 
     async fn run(&self, args: &[&str]) -> Result<String> {
         let out = gitcmd::run(self.git().args(args), Input::None).await?;
-        String::from_utf8(out).context("sortie git non UTF-8")
+        String::from_utf8(out).context("non-UTF-8 git output")
     }
 
-    /// Comme [`Self::run`], avec le code de sortie et la sortie d'erreur complète.
+    /// Like [`Self::run`], returning exit status and full stderr.
     async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
         gitcmd::output(self.git().args(args), Input::None).await
     }
@@ -833,37 +833,37 @@ impl Work {
         gitcmd::run(self.git().args(args), Input::Bytes(input)).await
     }
 
-    /// `git` avec l'index temporaire du rejeu.
+    /// `git` using the temporary replay index.
     async fn run_index(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
         let mut cmd = self.git();
-        cmd.env("GIT_INDEX_FILE", self.dir.join("index-rejeu"))
+        cmd.env("GIT_INDEX_FILE", self.dir.join("index-replay"))
             .args(args);
         gitcmd::run(&mut cmd, Input::Bytes(input)).await
     }
 
-    /// Le second dépôt lit les objets du premier (`objects/info/alternates`), sans transfert
-    /// ni protocole `file` (SEC-21).
+    /// The second repo reads the first repo's objects (`objects/info/alternates`), with no
+    /// transfer and no `file` protocol (SEC-21).
     fn borrow_objects_of(&self, other: &Work) -> Result<()> {
         let objects = other.dir.join("objects");
         let mut line = objects
             .to_str()
-            .context("chemin du dépôt temporaire non UTF-8")?
+            .context("non-UTF-8 temporary repo path")?
             .to_string();
         line.push('\n');
         std::fs::write(self.dir.join("objects/info/alternates"), line)?;
         Ok(())
     }
 
-    /// Rejoue les commits poussés sur l'arbre complet de `head` : chaque commit garde ses
-    /// en-têtes (auteur, dates, message…) et reçoit l'arbre de son parent rejoué modifié par ses
-    /// seuls changements ; le premier a `head` pour unique parent. Les suppressions passent en
-    /// premier (un fichier remplacé par un dossier, ou l'inverse) ; un fichier qui prendrait la
-    /// place d'un dossier existant, ou l'inverse, fait échouer le rejeu au lieu d'écraser un
-    /// contenu de H. Rend le dernier commit.
+    /// Replays pushed commits onto `head`'s full tree: each commit keeps its headers
+    /// (author, dates, message…) and gets its replayed parent's tree modified only by its own
+    /// changes; the first commit has `head` as its sole parent. Deletions run first (a file
+    /// replaced by a directory or vice versa); a file colliding with an existing directory
+    /// (or vice versa) fails replay instead of overwriting content from H. Returns the final
+    /// commit SHA.
     async fn replay_on(&self, head: &str, pushed: &[PushCommit]) -> Result<String> {
         self.run_index(&["read-tree", head], b"")
             .await
-            .context("lecture de l'arbre de H")?;
+            .context("reading H tree")?;
         let listing = self.run_index(&["ls-files", "-z"], b"").await?;
         let mut tree = PathSet::default();
         for path in listing.split(|b| *b == 0).filter(|p| !p.is_empty()) {
@@ -880,7 +880,7 @@ impl Work {
             for ch in &c.changes {
                 if let Some(e) = &ch.new {
                     if tree.conflicts(&ch.path) {
-                        bail!("rejeu : {} heurte un dossier ou un fichier de H", ch.path);
+                        bail!("replay: {} conflicts with a folder or file in H", ch.path);
                     }
                     tree.insert(&ch.path);
                     list.extend_from_slice(
@@ -892,7 +892,7 @@ impl Work {
             if !list.is_empty() {
                 self.run_index(&["update-index", "-z", "--index-info"], &list)
                     .await
-                    .context("rejeu des changements")?;
+                    .context("replaying changes")?;
             }
             let tree = self.run_index(&["write-tree"], b"").await?;
             let tree = String::from_utf8(tree)?.trim().to_string();
@@ -906,7 +906,7 @@ impl Work {
         Ok(parent)
     }
 
-    /// Lecture du paquet reçu : objets contrôlés (`--strict`, liens compris), taille bornée.
+    /// Indexes the received packfile: objects validated (`--strict`, including links), size bounded.
     async fn index_pack(&self, pack: &PackFile, max_bytes: u64) -> Result<()> {
         let max = format!("--max-input-size={max_bytes}");
         let file = pack.open()?;
@@ -916,11 +916,11 @@ impl Work {
             Input::File(file),
         )
         .await
-        .context("paquet reçu illisible")?;
+        .context("unreadable received pack")?;
         Ok(())
     }
 
-    /// Tout objet atteignable depuis `new` (hors vue `base`) est présent (SEC-03).
+    /// Every object reachable from `new` (outside view `base`) is present (SEC-03).
     async fn is_complete(&self, new: &str, base: Option<&str>) -> Result<bool> {
         let not_base = base.map(|b| format!("^{b}"));
         let mut args = vec!["rev-list", "--objects", "--missing=print", new];
@@ -937,7 +937,7 @@ impl Work {
             .any(|l| l.first() == Some(&b'?')))
     }
 
-    /// Tous ces objets sont présents dans ce dépôt (sans emprunt).
+    /// All these objects are present in this repo (without alternates).
     async fn all_present(&self, oids: &[&str]) -> Result<bool> {
         if oids.is_empty() {
             return Ok(true);
@@ -962,11 +962,11 @@ impl Work {
         match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => bail!("git merge-base a échoué"),
+            _ => bail!("git merge-base failed"),
         }
     }
 
-    /// Changements de `commit` par rapport à `parent` (ou à l'arbre vide).
+    /// Changes in `commit` relative to `parent` (or the empty tree).
     async fn changes(&self, parent: Option<&str>, commit: &str) -> Result<Vec<Change>> {
         let mut args = vec![
             "diff-tree",
@@ -988,7 +988,7 @@ impl Work {
         }
         let out = self.run_bytes(&args, b"").await?;
         let raw = parse_raw_diff(&out)?;
-        // Tailles par un seul `cat-file --batch-check`.
+        // Sizes in a single `cat-file --batch-check`.
         let mut oids: Vec<&str> = Vec::new();
         for d in &raw {
             for (mode, oid) in [(d.old_mode, &d.old_oid), (d.new_mode, &d.new_oid)] {
@@ -1023,11 +1023,11 @@ impl Work {
         if mode == 0 {
             return Ok(None);
         }
-        // Échec fermé : un objet sans taille connue est un objet absent.
+        // Fail closed: an object with unknown size is treated as missing.
         let size = match sizes.get(oid) {
             Some(n) => *n,
             None if mode == MODE_GITLINK => 0,
-            None => bail!("objet absent du paquet"),
+            None => bail!("object missing from pack"),
         };
         let text = match text_of {
             Some(path)
@@ -1060,22 +1060,22 @@ impl Work {
             .run_bytes(&["cat-file", "--batch-check"], input.as_bytes())
             .await?;
         for line in String::from_utf8_lossy(&out).lines() {
-            // "<oid> <type> <taille>" ; "<oid> missing" : échec fermé.
+            // "<oid> <type> <size>"; "<oid> missing": fail closed.
             let mut f = line.split(' ');
             match (f.next(), f.next(), f.next()) {
                 (Some(oid), Some(_), Some(size)) => {
-                    let n = size.parse().context("taille illisible")?;
+                    let n = size.parse().context("unreadable size")?;
                     sizes.insert(oid.to_string(), n);
                 }
-                _ => bail!("objet absent du paquet"),
+                _ => bail!("object missing from pack"),
             }
         }
         Ok(sizes)
     }
 }
 
-/// Fichiers d'un arbre et nombre de fichiers sous chaque dossier, pour refuser qu'un fichier
-/// prenne la place d'un dossier (ou l'inverse) pendant le rejeu.
+/// Files in a tree and file count under each directory, to reject a file replacing a directory
+/// (or vice versa) during replay.
 #[derive(Default)]
 struct PathSet {
     files: std::collections::HashSet<String>,
@@ -1108,21 +1108,21 @@ impl PathSet {
         }
     }
 
-    /// `path` est un dossier, ou l'un de ses dossiers parents est un fichier.
+    /// `path` is a directory, or one of its parent directories is a file.
     fn conflicts(&self, path: &str) -> bool {
         self.dirs.contains_key(path) || Self::parents(path).any(|d| self.files.contains(d))
     }
 }
 
-/// Objet commit `raw` avec un autre arbre et un seul parent ; le reste (auteur, dates, message,
-/// autres en-têtes) à l'identique.
+/// Commit object `raw` with a different tree and a single parent; everything else (author,
+/// dates, message, other headers) unchanged.
 fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
     let mut rest = raw;
     loop {
         let end = rest
             .iter()
             .position(|b| *b == b'\n')
-            .context("objet commit tronqué")?;
+            .context("truncated commit object")?;
         let line = &rest[..end];
         if line.starts_with(b"tree ") || line.starts_with(b"parent ") {
             rest = &rest[end + 1..];
@@ -1135,7 +1135,7 @@ fn rewrite_commit(raw: &[u8], tree: &str, parent: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Une ligne de `git diff-tree --raw -z`.
+/// One line of `git diff-tree --raw -z`.
 #[derive(Debug, PartialEq, Eq)]
 struct RawDiff {
     old_mode: u32,
@@ -1145,23 +1145,23 @@ struct RawDiff {
     path: String,
 }
 
-/// Lit `:<mode> <mode> <id> <id> <statut>\0<chemin>\0…` (sans renommages).
+/// Parses `:<mode> <mode> <id> <id> <status>\0<path>\0…` (without rename detection).
 fn parse_raw_diff(out: &[u8]) -> Result<Vec<RawDiff>> {
     let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
     let mut diffs = Vec::new();
     while let Some(meta) = fields.next() {
-        let meta = std::str::from_utf8(meta).context("sortie diff-tree non UTF-8")?;
+        let meta = std::str::from_utf8(meta).context("non-UTF-8 diff-tree output")?;
         let meta = meta
             .strip_prefix(':')
-            .context("sortie diff-tree inattendue")?;
+            .context("unexpected diff-tree output")?;
         let parts: Vec<&str> = meta.split(' ').collect();
         if parts.len() != 5 {
-            bail!("sortie diff-tree inattendue : {meta}");
+            bail!("unexpected diff-tree output: {meta}");
         }
-        let mode = |s: &str| u32::from_str_radix(s, 8).context("mode illisible");
-        let path = fields.next().context("chemin absent")?;
+        let mode = |s: &str| u32::from_str_radix(s, 8).context("unreadable mode");
+        let path = fields.next().context("missing path")?;
         let path =
-            String::from_utf8(path.to_vec()).map_err(|_| anyhow::anyhow!("chemin non UTF-8"))?;
+            String::from_utf8(path.to_vec()).map_err(|_| anyhow::anyhow!("non-UTF-8 path"))?;
         diffs.push(RawDiff {
             old_mode: mode(parts[0])?,
             new_mode: mode(parts[1])?,
@@ -1179,11 +1179,11 @@ mod tests {
 
     #[test]
     fn upstream_body_is_not_logged() {
-        let err = "git push --quiet a échoué : remote: josh-proxy: pre-receive hook\n\
+        let err = "git push --quiet failed: remote: josh-proxy: pre-receive hook\n\
                    remote: upstream: response status: 500 Internal Server Error\n\
-                   remote: upstream: response body:\nremote: remote: refusé: SECRET-X\n";
+                   remote: upstream: response body:\nremote: remote: denied: SECRET-X\n";
         let s = upstream_summary(err);
-        assert_eq!(s, "statut amont 500 Internal Server Error");
+        assert_eq!(s, "upstream status 500 Internal Server Error");
         assert!(!upstream_summary("remote: SECRET-X").contains("SECRET"));
     }
 
@@ -1201,11 +1201,11 @@ mod tests {
 
     #[test]
     fn commit_rewrite_keeps_headers_and_message() {
-        let raw = b"tree aaaa\nparent bbbb\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\ncorps\n";
+        let raw = b"tree aaaa\nparent bbbb\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\nbody\n";
         let out = rewrite_commit(raw, "tttt", "pppp").unwrap();
         assert_eq!(
             out,
-            b"tree tttt\nparent pppp\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\ncorps\n"
+            b"tree tttt\nparent pppp\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0100\n\nmessage\n\nbody\n"
         );
         let root = b"tree aaaa\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n";
         assert_eq!(
@@ -1224,7 +1224,7 @@ mod tests {
         assert!(t.conflicts("rh"));
         assert!(t.conflicts("dev/notes.md/x"));
         assert!(!t.conflicts("dev/notes.md"));
-        assert!(!t.conflicts("rh/direction/autre.md"));
+        assert!(!t.conflicts("rh/direction/other.md"));
         t.remove("rh/direction/grille.md");
         assert!(!t.conflicts("rh/direction"));
         assert!(!t.conflicts("rh"));
@@ -1266,9 +1266,9 @@ mod tests {
             blob("secret").await,
             blob("notes").await,
             blob("notes v2").await,
-            blob("nouveau").await,
+            blob("new").await,
         );
-        // H : un dossier caché (rh/direction/) et un fichier visible.
+        // H: a hidden folder (rh/direction/) and a visible file.
         let index =
             format!("100644 {secret}\trh/direction/grille.md\0100644 {notes}\tdev/notes.md\0");
         work.run_index(
@@ -1292,7 +1292,7 @@ mod tests {
             )
             .await
             .unwrap());
-        // Commit poussé (vue sans rh/direction/) : dev/notes.md modifié, dev/a.md ajouté.
+        // Pushed commit (view without rh/direction/): dev/notes.md modified, dev/a.md added.
         let pushed_c = id(work
             .run_bytes(
                 &["hash-object", "-t", "commit", "-w", "--stdin"],
@@ -1333,7 +1333,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(msg.trim(), "A|push");
-        // Un fichier à la place du dossier caché : le rejeu échoue, rien n'est écrasé.
+        // A file replacing the hidden folder: replay fails, nothing is overwritten.
         let collide = vec![PushCommit {
             id: pushed_c,
             changes: vec![change("rh/direction", entry(&extra))],
@@ -1343,7 +1343,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
     }
 
-    /// Le dépôt temporaire est créé en 0700 et supprimé à la fin.
+    /// Temporary repo is created with mode 0700 and removed on drop.
     #[tokio::test]
     async fn work_dir_is_private_and_removed() {
         use std::os::unix::fs::PermissionsExt;

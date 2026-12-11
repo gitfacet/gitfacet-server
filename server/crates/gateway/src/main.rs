@@ -1,14 +1,13 @@
-//! `git-acl-gateway` : binaire de l'image OSS. Seul endroit qui choisit les modules :
-//! un dépôt (`tenant-single`), une identité (`identity-dev` ou `identity-oidc`), un accès amont
-//! (`upstream-github` ou `upstream-local-git`), les règles lues par josh (`policy-josh`) et un
-//! josh fixe ([`StaticJosh`]). Voir docs/architecture-modules.md et server/README.md.
+//! `git-acl-gateway`: OSS image binary. Single place that selects the modules:
+//! one repository (`tenant-single`), one identity provider (`identity-dev` or `identity-oidc`),
+//! one upstream backend (`upstream-github` or `upstream-local-git`), rules read through josh
+//! (`policy-josh`), and a fixed josh ([`StaticJosh`]). See docs/architecture-modules.md and
+//! server/README.md.
 
 #[cfg(not(any(feature = "identity-dev", feature = "identity-oidc")))]
-compile_error!("au moins un module d'identité est requis : identity-dev ou identity-oidc");
+compile_error!("at least one identity module is required: identity-dev or identity-oidc");
 #[cfg(not(any(feature = "upstream-github", feature = "upstream-local-git")))]
-compile_error!(
-    "au moins un module d'accès amont est requis : upstream-github ou upstream-local-git"
-);
+compile_error!("at least one upstream module is required: upstream-github or upstream-local-git");
 
 use anyhow::{bail, Result};
 use gitacl_core::{
@@ -19,7 +18,7 @@ use gitacl_gateway::{http_client, serve, Gateway, GatewayConfig, StaticJosh};
 use gitacl_policy_josh::JoshPolicy;
 use gitacl_tenant_single::SingleTenantResolver;
 
-/// Identité choisie par `IDENTITY_PROVIDER` (`oidc` par défaut, `dev` pour les bancs).
+/// Identity selected by `IDENTITY_PROVIDER` (`oidc` by default, `dev` for test suites).
 enum AnyIdentity {
     #[cfg(feature = "identity-dev")]
     Dev(gitacl_identity_dev::Dev),
@@ -65,7 +64,7 @@ impl IdentityProvider for AnyIdentity {
     }
 }
 
-/// Accès amont choisi par `UPSTREAM_BACKEND` (`github` par défaut, `local-git` pour les bancs).
+/// Upstream access selected by `UPSTREAM_BACKEND` (`github` by default, `local-git` for tests).
 enum AnyUpstream {
     #[cfg(feature = "upstream-github")]
     Github(gitacl_upstream_github::GithubToken),
@@ -93,14 +92,14 @@ impl UpstreamBackend for AnyUpstream {
     }
 }
 
-/// Variable posée et non vide.
+/// Environment variable set and non-empty.
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-#[allow(dead_code)] // inutilisée quand tous les modules sont présents
+#[allow(dead_code)] // unused when all modules are compiled in
 fn absent(module: &str) -> anyhow::Error {
-    anyhow::anyhow!("module absent de cette image : {module}")
+    anyhow::anyhow!("module not included in this image: {module}")
 }
 
 fn upstream_from_env() -> Result<AnyUpstream> {
@@ -122,7 +121,7 @@ fn upstream_from_env() -> Result<AnyUpstream> {
             return Err(absent("upstream-local-git"));
         }
         Some(_) => {
-            bail!("configuration invalide : UPSTREAM_BACKEND doit valoir github ou local-git")
+            bail!("invalid configuration: UPSTREAM_BACKEND must be github or local-git")
         }
     }
 }
@@ -147,17 +146,17 @@ async fn identity_from_env(cfg: &mut GatewayConfig) -> Result<AnyIdentity> {
             {
                 use gitacl_identity_dev::Dev;
                 Dev::check_env(var)?;
-                // SEC-19 : sans vérification d'identité, seule une écoute locale est admise.
+                // SEC-19: without identity verification, only loopback listening is allowed.
                 Dev::check_listen(
                     cfg.listen,
                     std::env::var("GITACL_DEV_ALLOW_REMOTE").as_deref() == Ok("1"),
                 )?;
-                // Bancs de développement : pas de limite de débit des pushs sauf demande explicite.
+                // Dev test harnesses: no push rate limit unless explicitly requested.
                 if std::env::var_os("GITACL_PUSHES_PER_MINUTE").is_none() {
                     cfg.limits.pushes_per_minute = usize::MAX;
                 }
                 tracing::warn!(
-                    "IDENTITY_PROVIDER=dev : l'identité est le nom d'utilisateur HTTP Basic, sans vérification. Jamais en production."
+                    "IDENTITY_PROVIDER=dev: identity is the HTTP Basic username, unverified. Never use in production."
                 );
                 Ok(AnyIdentity::Dev(Dev::new()))
             }
@@ -167,7 +166,7 @@ async fn identity_from_env(cfg: &mut GatewayConfig) -> Result<AnyIdentity> {
                 Err(absent("identity-dev"))
             }
         }
-        Some(_) => bail!("configuration invalide : IDENTITY_PROVIDER doit valoir oidc ou dev"),
+        Some(_) => bail!("invalid configuration: IDENTITY_PROVIDER must be oidc or dev"),
     }
 }
 
@@ -179,7 +178,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    // Ordre des contrôles : dépôt servi d'abord (message recherché par les bancs de l'image).
+    // Check order: served repository first (error message asserted by image tests).
     let mut cfg = GatewayConfig::from_env()?;
     let upstream = upstream_from_env()?;
     let tenants = SingleTenantResolver::from_env(upstream)?;
@@ -194,7 +193,7 @@ async fn main() -> Result<()> {
         branch = %tenants.tenant().branch,
         josh = %josh.base_url(),
         upstream = tenants.upstream().kind(),
-        "modules assemblés"
+        "modules wired"
     );
     serve(Gateway {
         cfg,

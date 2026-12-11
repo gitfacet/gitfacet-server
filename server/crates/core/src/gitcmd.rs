@@ -1,6 +1,6 @@
-//! Lancement de `git` par la passerelle (SEC-05, SEC-20, SEC-21) : environnement vidé,
-//! configuration du poste ignorée, protocoles et redirections bornés, processus tué s'il est
-//! abandonné, durée maximale `GITACL_GIT_TIMEOUT_SECS`.
+//! Spawning `git` from the gateway (SEC-05, SEC-20, SEC-21): cleared environment,
+//! host configuration ignored, protocols and redirects constrained, process killed on drop,
+//! timeout bounded by `GITACL_GIT_TIMEOUT_SECS`.
 
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -13,11 +13,11 @@ use tokio::process::Command;
 
 use crate::secret::Secret;
 
-/// Durée maximale d'une commande `git` par défaut (secondes).
+/// Default maximum duration of a `git` command (seconds).
 pub const DEFAULT_GIT_TIMEOUT_SECS: u64 = 120;
 static TIMEOUT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_GIT_TIMEOUT_SECS);
 
-/// Réglée une fois au démarrage depuis la configuration.
+/// Set once at startup from configuration.
 pub fn set_timeout(secs: u64) {
     TIMEOUT_SECS.store(secs.max(1), Ordering::SeqCst);
 }
@@ -26,10 +26,10 @@ pub fn timeout() -> Duration {
     Duration::from_secs(TIMEOUT_SECS.load(Ordering::SeqCst))
 }
 
-/// Variables du poste transmises à `git` ; tout le reste est retiré.
+/// Host environment variables forwarded to `git`; everything else is stripped.
 const KEPT_ENV: &[&str] = &["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
-/// Réglages imposés à chaque commande (`GIT_CONFIG_COUNT`).
+/// Settings enforced on every command (`GIT_CONFIG_COUNT`).
 const HARDENED: &[(&str, &str)] = &[
     ("gc.auto", "0"),
     ("core.fsmonitor", "false"),
@@ -41,8 +41,8 @@ const HARDENED: &[(&str, &str)] = &[
     ("credential.helper", ""),
 ];
 
-/// `git --git-dir <dir>` isolé ; `auth` (en-tête `Authorization` vers josh) passe par
-/// l'environnement, jamais par les arguments.
+/// Isolated `git --git-dir <dir>`; `auth` (`Authorization` header to josh) is passed via
+/// environment, never via command-line arguments.
 pub fn git_command(dir: &Path, auth: Option<&Secret>) -> Command {
     let mut c = Command::new("git");
     c.arg("--git-dir").arg(dir);
@@ -76,15 +76,15 @@ pub fn git_command(dir: &Path, auth: Option<&Secret>) -> Command {
     c
 }
 
-/// Entrée d'une commande.
+/// Input to a command.
 pub enum Input<'a> {
     None,
     Bytes(&'a [u8]),
-    /// Fichier déjà positionné (paquet reçu).
+    /// Pre-positioned file (received pack).
     File(std::fs::File),
 }
 
-/// Exécute la commande avec la durée maximale ; au-delà, le processus est tué.
+/// Runs the command with the configured timeout; kills the process if exceeded.
 pub async fn output(cmd: &mut Command, input: Input<'_>) -> Result<Output> {
     output_within(cmd, input, timeout()).await
 }
@@ -105,7 +105,7 @@ async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> 
             None
         }
     };
-    let mut child = cmd.spawn().context("lancement de git")?;
+    let mut child = cmd.spawn().context("spawning git")?;
     let writer = match (bytes, child.stdin.take()) {
         (Some(b), Some(mut stdin)) => Some(tokio::spawn(async move {
             let r = stdin.write_all(&b).await;
@@ -116,7 +116,7 @@ async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> 
     };
     let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
         Ok(r) => r?,
-        Err(_) => bail!("git : durée maximale de {limit:?} dépassée"),
+        Err(_) => bail!("git: timeout of {limit:?} exceeded"),
     };
     if let Some(w) = writer {
         let _ = w.await;
@@ -124,8 +124,8 @@ async fn output_within(cmd: &mut Command, input: Input<'_>, limit: Duration) -> 
     Ok(out)
 }
 
-/// Comme [`output`], erreur si le code de sortie n'est pas nul (arguments et fin de la sortie
-/// d'erreur de git, jamais l'environnement).
+/// Like [`output`], failing if exit status is non-zero (includes args and truncated stderr,
+/// never the environment).
 pub async fn run(cmd: &mut Command, input: Input<'_>) -> Result<Vec<u8>> {
     let out = output(cmd, input).await?;
     if !out.status.success() {
@@ -137,7 +137,7 @@ pub async fn run(cmd: &mut Command, input: Input<'_>) -> Result<Vec<u8>> {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         bail!(
-            "git {} a échoué : {}",
+            "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&out.stderr)
                 .trim()
@@ -155,7 +155,7 @@ mod tests {
 
     #[tokio::test]
     async fn environment_is_cleared_and_hardened() {
-        std::env::set_var("GITACL_TEST_LEAK", "fuite");
+        std::env::set_var("GITACL_TEST_LEAK", "leak");
         let dir = std::env::temp_dir();
         let mut c = git_command(&dir, Some(&Secret::new("Basic abc")));
         let envs: Vec<(String, Option<String>)> = c
@@ -188,7 +188,7 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "{k}");
         }
-        // Le jeton n'est jamais un argument.
+        // The token is never passed as an argument.
         assert!(!c
             .as_std()
             .get_args()

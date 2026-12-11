@@ -1,6 +1,6 @@
-//! Limites de ressources (SEC-04, SEC-05, SEC-12, SEC-15) derrière une petite interface : chaque
-//! limite reçoit une clé (l'espace de travail puis l'identité, SEC-10). L'entretien des paquets
-//! de josh est dans `gitacl_core::maintenance` (#16).
+//! Resource limits (SEC-04, SEC-05, SEC-12, SEC-15) behind a small interface: each limit
+//! receives a key (workspace then identity, SEC-10). Josh packfile maintenance lives in
+//! `gitacl_core::maintenance` (#16).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -9,18 +9,18 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Réglages, lus par `GatewayConfig` (variables `GITACL_*`).
+/// Settings read by `GatewayConfig` (`GITACL_*` variables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitsConfig {
-    /// Pushs traités en même temps (`GITACL_MAX_CONCURRENT_PUSHES`).
+    /// Concurrent pushes processed (`GITACL_MAX_CONCURRENT_PUSHES`).
     pub max_concurrent_pushes: usize,
-    /// Requêtes en cours en même temps (`GITACL_MAX_CONNECTIONS`).
+    /// Concurrent in-flight requests (`GITACL_MAX_CONNECTIONS`).
     pub max_connections: usize,
-    /// Durée maximale d'une commande `git` (`GITACL_GIT_TIMEOUT_SECS`).
+    /// Maximum duration of a `git` command (`GITACL_GIT_TIMEOUT_SECS`).
     pub git_timeout_secs: u64,
-    /// Inactivité maximale sur un appel à josh (`GITACL_UPSTREAM_TIMEOUT_SECS`).
+    /// Maximum inactivity on a josh call (`GITACL_UPSTREAM_TIMEOUT_SECS`).
     pub upstream_timeout_secs: u64,
-    /// Pushs acceptés par identité et par minute (`GITACL_PUSHES_PER_MINUTE`).
+    /// Pushes accepted per identity per minute (`GITACL_PUSHES_PER_MINUTE`).
     pub pushes_per_minute: usize,
 }
 
@@ -44,7 +44,7 @@ impl LimitsConfig {
                 None => Ok(default),
                 Some(v) => match v.trim().parse::<u64>() {
                     Ok(n) if n > 0 => Ok(n),
-                    _ => bail!("{name} invalide : {v:?} (entier positif attendu)"),
+                    _ => bail!("invalid {name}: {v:?} (positive integer expected)"),
                 },
             }
         };
@@ -62,18 +62,18 @@ impl LimitsConfig {
     }
 }
 
-/// Identités suivies au plus par la limite de débit.
+/// Maximum identities tracked by the rate limiter.
 const RATE_KEYS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-/// Durée de mémoire de `/ready`.
+/// Cache TTL for `/ready`.
 pub const READY_TTL: Duration = Duration::from_secs(5);
 
 pub struct Limits {
     pub cfg: LimitsConfig,
     pushes: Arc<Semaphore>,
     rate: Mutex<HashMap<String, VecDeque<Instant>>>,
-    /// Dernier succès de `/ready` (moment, dépôt, tête) ; le verrou est tenu pendant la sonde (une
-    /// seule à la fois).
+    /// Last `/ready` success `(timestamp, repo, head)`; lock is held during the probe (one
+    /// at a time).
     pub ready: tokio::sync::Mutex<Option<(Instant, gitacl_core::RepoKey, String)>>,
 }
 
@@ -87,12 +87,12 @@ impl Limits {
         }
     }
 
-    /// Permis de traiter un push, sans attente ; `None` : trop de pushs en cours.
+    /// Non-blocking permit to process a push; `None` if too many pushes are in flight.
     pub fn try_push(&self) -> Option<OwnedSemaphorePermit> {
         self.pushes.clone().try_acquire_owned().ok()
     }
 
-    /// Fenêtre glissante d'une minute par clé ; `false` : limite atteinte (rien n'est compté).
+    /// Sliding one-minute window per key; `false`: limit reached (not recorded).
     pub fn allow_push(&self, key: &str) -> bool {
         self.allow_at(key, Instant::now())
     }
@@ -101,7 +101,7 @@ impl Limits {
         let max = self.cfg.pushes_per_minute;
         let mut table = self.rate.lock().unwrap();
         if !table.contains_key(key) && table.len() >= RATE_KEYS {
-            // Table pleine : on oublie les clés sans push récent, sinon la plus ancienne.
+            // Table full: drop keys with no recent push, else evict the oldest.
             table.retain(|_, q| {
                 q.back()
                     .is_some_and(|t| now.duration_since(*t) < RATE_WINDOW)
