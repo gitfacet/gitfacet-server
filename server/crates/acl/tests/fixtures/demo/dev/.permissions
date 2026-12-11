@@ -4,6 +4,6 @@ grants:
   "alice": admin
 
 files:
-  # Les ADR engagent toute l'équipe : changements via PR.
+  # ADRs commit the whole team: changes via PR.
   "choix-tech.md":
     push_mode: pr

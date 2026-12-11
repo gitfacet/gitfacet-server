@@ -6,12 +6,12 @@ grants:
   "@rh-directors": admin
 
 files:
-  # Restreint : seuls les directeurs RH voient la grille (le nom reste visible ici).
+  # Restricted: only HR directors see the pay scale (the filename remains visible here).
   "grille-salaires.md":
     inherit: false
     grants:
       "@rh-directors": admin
-  # Élargi : les managers peuvent proposer des changements, via PR uniquement.
+  # Widened: managers may propose changes, via PR only.
   "politique-rh.md":
     push_mode: pr
     grants:

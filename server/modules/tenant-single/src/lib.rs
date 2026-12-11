@@ -1,8 +1,8 @@
-//! Module `tenant-single` : un seul dépôt servi, espace de travail `default`.
+//! `tenant-single` module: one served repository, `default` workspace.
 //!
-//! `GITACL_REPO` (repli `GITHUB_REPO`), `GITACL_BRANCH` (défaut `main`). `resolve` rend
-//! `Unknown` si le chemin demandé diffère du dépôt configuré (comparaison exacte, casse
-//! comprise), sinon demande l'accès amont au module `upstream-*`.
+//! `GITACL_REPO` (fallback `GITHUB_REPO`), `GITACL_BRANCH` (default `main`). `resolve` returns
+//! `Unknown` if the requested path differs from the configured repo (exact case-sensitive match),
+//! otherwise requests upstream access from the `upstream-*` module.
 
 use anyhow::{bail, Context, Result};
 use gitacl_core::{
@@ -10,10 +10,10 @@ use gitacl_core::{
     TenantResolver, UpstreamBackend,
 };
 
-/// Espace de travail unique du mono-locataire.
+/// Single workspace ID in single-tenant mode.
 pub const DEFAULT_TENANT: &str = "default";
 
-/// `o/r` à partir de `o/r`, `o/r.git`, `https://github.com/o/r(.git)` ou `git@github.com:o/r.git`.
+/// Extracts `o/r` from `o/r`, `o/r.git`, `https://github.com/o/r(.git)`, or `git@github.com:o/r.git`.
 pub fn normalize_repo(raw: &str) -> String {
     let mut r = raw.trim();
     for prefix in ["https://", "http://"] {
@@ -41,21 +41,21 @@ impl<U: UpstreamBackend> SingleTenantResolver<U> {
         let var = |name: &str| get(name).filter(|v| !v.is_empty());
         let repo = var("GITACL_REPO")
             .or_else(|| var("GITHUB_REPO"))
-            .context("GITACL_REPO (ou GITHUB_REPO) est obligatoire (ex. etdej/git-acl-demo)")?;
+            .context("GITACL_REPO (or GITHUB_REPO) is required (e.g. etdej/git-acl-demo)")?;
         let repo = normalize_repo(&repo);
         if repo.is_empty()
             || repo.contains(':')
             || repo.split('/').any(|s| s.is_empty() || s == "..")
         {
-            bail!("GITACL_REPO invalide : {repo:?}");
+            bail!("invalid GITACL_REPO: {repo:?}");
         }
         let branch = var("GITACL_BRANCH").unwrap_or_else(|| "main".into());
         if !valid_branch(&branch) {
-            bail!("GITACL_BRANCH invalide : {branch:?}");
+            bail!("invalid GITACL_BRANCH: {branch:?}");
         }
         if var("GITACL_ACL_TTL_SECS").is_some() {
             tracing::warn!(
-                "GITACL_ACL_TTL_SECS est ignorée : les règles sont lues au commit servi, sans durée de vie"
+                "GITACL_ACL_TTL_SECS is ignored: rules are read at the served commit, with no TTL"
             );
         }
         Ok(SingleTenantResolver {
@@ -78,7 +78,7 @@ impl<U: UpstreamBackend> SingleTenantResolver<U> {
 
     async fn resolution(&self) -> Result<Resolution, TenantError> {
         let upstream = self.upstream.access(&self.tenant).await.map_err(|e| {
-            TenantError::Unavailable(format!("accès amont ({}) : {e:#}", self.upstream.kind()))
+            TenantError::Unavailable(format!("upstream access ({}): {e:#}", self.upstream.kind()))
         })?;
         Ok(Resolution {
             tenant: self.tenant.clone(),
@@ -104,8 +104,8 @@ impl<U: UpstreamBackend> TenantResolver for SingleTenantResolver<U> {
     }
 
     async fn upstream_denied(&self, tenant: &TenantContext) {
-        // Jeton fixe : rien à oublier. L'alerte est écrite par la passerelle.
-        tracing::debug!(tenant = %tenant.id, "accès amont refusé : jeton fixe, rien à oublier");
+        // Static token: nothing to evict. Alert is logged by the gateway.
+        tracing::debug!(tenant = %tenant.id, "upstream access refused: static token, nothing to evict");
     }
 
     async fn probe(&self) -> Result<Option<Resolution>, TenantError> {
@@ -142,6 +142,8 @@ mod tests {
         AuthenticatedIdentity {
             person: "alice".into(),
             external_subject: "alice".into(),
+            issuer: None,
+            email: None,
         }
     }
 
@@ -153,7 +155,7 @@ mod tests {
             .to_string();
         assert_eq!(
             e,
-            "GITACL_REPO (ou GITHUB_REPO) est obligatoire (ex. etdej/git-acl-demo)"
+            "GITACL_REPO (or GITHUB_REPO) is required (e.g. etdej/git-acl-demo)"
         );
     }
 

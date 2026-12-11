@@ -1,18 +1,18 @@
-//! Entretien automatique des fichiers de paquet du dépôt interne de josh (#16, plan §2.7).
+//! Automatic packfile maintenance for josh's internal repository (#16, plan §2.7).
 //!
-//! josh ne lit plus son dépôt interne au-delà de 32 fichiers de paquet. Après chaque opération,
-//! la passerelle compte les `.pack` de `<josh_dir>/overlay/objects/pack` ; au seuil souple (20
-//! par défaut) elle les regroupe, à chaud, avec la seule commande vérifiée en phase 0 :
+//! josh can no longer read its internal repository beyond 32 packfiles. After each operation,
+//! the gateway counts `.pack` files in `<josh_dir>/overlay/objects/pack`; at the soft threshold
+//! (default 20) it repacks them live using the only command verified in phase 0:
 //!
 //! ```text
 //! GIT_ALTERNATE_OBJECT_DIRECTORIES=<josh_dir>/mirror/objects \
 //!   git -C <josh_dir>/overlay repack -d -n -l --cruft --no-write-bitmap-index -q
 //! ```
 //!
-//! Un verrou lecteurs/écrivain par espace de travail : chaque push le tient en mode partagé, le
-//! regroupement en mode exclusif. Les lectures ne prennent rien sous le seuil dur (28 par
-//! défaut) ; au seuil dur, toute opération attend la fin du regroupement (30 s au plus), puis
-//! reçoit [`Busy`] (503 avec `Retry-After: 5`).
+//! One reader/writer lock per workspace: each push holds it shared, repacking holds it
+//! exclusively. Reads take no lock below the hard threshold (default 28); at the hard
+//! threshold, every operation waits for the repack to finish (at most 30 s), then returns
+//! [`Busy`] (503 with `Retry-After: 5`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -31,22 +31,22 @@ pub const DEFAULT_SOFT_PACKS: usize = 20;
 pub const DEFAULT_HARD_PACKS: usize = 28;
 pub const DEFAULT_REPACK_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Délai minimal avant un nouvel essai après un échec.
+/// Minimum delay before retrying after a failure.
 pub const RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Intervalle de nouveau comptage pendant une attente au seuil dur.
+/// Recount polling interval while waiting at the hard threshold.
 const GATE_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaintenanceConfig {
-    /// `GITACL_REPACK_SOFT_PACKS`, défaut 20.
+    /// `GITACL_REPACK_SOFT_PACKS`, default 20.
     pub soft_packs: usize,
-    /// `GITACL_REPACK_HARD_PACKS`, défaut 28.
+    /// `GITACL_REPACK_HARD_PACKS`, default 28.
     pub hard_packs: usize,
-    /// `GITACL_REPACK_TIMEOUT_SECS`, défaut 120.
+    /// `GITACL_REPACK_TIMEOUT_SECS`, default 120.
     pub repack_timeout: Duration,
-    /// Attente maximale d'une opération au seuil dur, 30 s.
+    /// Maximum wait for an operation at the hard threshold, 30 s.
     pub gate_timeout: Duration,
-    /// `GITACL_GIT_BIN`, défaut `git`.
+    /// `GITACL_GIT_BIN`, default `git`.
     pub git_bin: PathBuf,
 }
 
@@ -74,7 +74,7 @@ impl MaintenanceConfig {
                 None => Ok(default),
                 Some(v) => match v.trim().parse::<u64>() {
                     Ok(n) if n > 0 => Ok(n),
-                    _ => bail!("{name} invalide : {v:?} (entier positif attendu)"),
+                    _ => bail!("invalid {name}: {v:?} (positive integer expected)"),
                 },
             }
         };
@@ -82,8 +82,8 @@ impl MaintenanceConfig {
         let hard = num("GITACL_REPACK_HARD_PACKS", d.hard_packs as u64)? as usize;
         if soft > hard || hard >= 32 {
             bail!(
-                "seuils de regroupement invalides : souple {soft}, dur {hard} \
-                 (souple ≤ dur < 32 attendu)"
+                "invalid repack thresholds: soft {soft}, hard {hard} \
+                 (soft <= hard < 32 expected)"
             );
         }
         Ok(MaintenanceConfig {
@@ -101,7 +101,7 @@ impl MaintenanceConfig {
     }
 }
 
-/// Nombre de fichiers de paquet du dépôt interne de josh (`<josh_dir>/overlay/objects/pack`).
+/// Number of packfiles in josh's internal repository (`<josh_dir>/overlay/objects/pack`).
 pub fn pack_count(josh_dir: &Path) -> usize {
     std::fs::read_dir(josh_dir.join("overlay/objects/pack"))
         .map(|d| {
@@ -112,8 +112,8 @@ pub fn pack_count(josh_dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Commande de regroupement exacte (phase 0, scénarios 19 et 20). Jamais `-a` sans `--cruft` :
-/// le dépôt interne n'a aucune branche, ses objets seraient supprimés.
+/// Exact repack command (phase 0, scenarios 19 and 20). Never `-a` without `--cruft`:
+/// the internal repository has no branches, so its objects would be deleted.
 pub fn repack_command(cfg: &MaintenanceConfig, josh_dir: &Path) -> Command {
     let mut c = Command::new(&cfg.git_bin);
     c.env_clear();
@@ -149,7 +149,7 @@ pub fn repack_command(cfg: &MaintenanceConfig, josh_dir: &Path) -> Command {
     c
 }
 
-/// Opération refusée : regroupement trop long au seuil dur (→ 503, `Retry-After: 5`).
+/// Refused operation: repack took too long at the hard threshold (→ 503, `Retry-After: 5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Busy;
 
@@ -171,15 +171,15 @@ struct Workspace {
     state: Mutex<State>,
 }
 
-/// Un verrou lecteurs/écrivain par espace de travail.
+/// One reader/writer lock per workspace.
 pub struct PackMaintenance {
     cfg: MaintenanceConfig,
     workspaces: Mutex<HashMap<String, Arc<Workspace>>>,
     retry_delay: Duration,
 }
 
-/// Garde d'opération : partagée pour `Write`, rien pour `Read`. À sa destruction, le nombre de
-/// paquets est recompté en tâche de fond (le client n'attend pas).
+/// Operation guard: shared for `Write`, none for `Read`. On drop, packfile count is checked
+/// in a background task (the client does not wait).
 pub struct OpGuard {
     shared: Option<OwnedRwLockReadGuard<()>>,
     after: Option<(Arc<PackMaintenance>, String, PathBuf)>,
@@ -198,12 +198,12 @@ impl Drop for OpGuard {
     }
 }
 
-/// Côté écrivain du verrou d'un espace de travail.
+/// Writer side of a workspace's lock.
 pub struct ExclusiveGuard {
     _guard: OwnedRwLockWriteGuard<()>,
 }
 
-/// Remet `running` à faux même si le regroupement est abandonné en cours de route.
+/// Resets `running` to false even if the repack is cancelled mid-way.
 struct Running<'a> {
     ws: &'a Workspace,
     failed: bool,
@@ -247,7 +247,7 @@ impl PackMaintenance {
             .clone()
     }
 
-    /// Début d'une opération sur le josh de `workspace_id`, dont le dossier local est `josh_dir`.
+    /// Starts an operation on `workspace_id`'s josh, whose local directory is `josh_dir`.
     pub async fn enter(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -260,7 +260,7 @@ impl PackMaintenance {
             tracing::warn!(
                 workspace = %workspace_id,
                 packs = pack_count(josh_dir),
-                "seuil dur de paquets atteint : opération en attente du regroupement"
+                "hard pack threshold reached: operation waiting for repack"
             );
             loop {
                 if !ws.state.lock().unwrap().running {
@@ -278,7 +278,7 @@ impl PackMaintenance {
                     break;
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    tracing::error!(workspace = %workspace_id, "opération refusée : regroupement des paquets trop long");
+                    tracing::error!(workspace = %workspace_id, "operation refused: pack repack took too long");
                     return Err(Busy);
                 }
             }
@@ -301,7 +301,7 @@ impl PackMaintenance {
         })
     }
 
-    /// Exclusivité sur l'espace de travail, pour arrêter son josh ou supprimer son dossier.
+    /// Exclusive access on the workspace, to stop its josh or remove its directory.
     pub async fn exclusive(self: &Arc<Self>, workspace_id: &str) -> ExclusiveGuard {
         let ws = self.workspace(workspace_id);
         ExclusiveGuard {
@@ -309,8 +309,8 @@ impl PackMaintenance {
         }
     }
 
-    /// Compte les paquets et regroupe si le seuil souple est atteint. Un seul regroupement à la
-    /// fois par espace de travail ; après un échec, pas de nouvel essai avant 30 s.
+    /// Counts packfiles and repacks if the soft threshold is reached. At most one repack at
+    /// a time per workspace; after a failure, no retry for 30 s.
     pub async fn maintain(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -332,7 +332,7 @@ impl PackMaintenance {
             failed: false,
             retry_delay: self.retry_delay,
         };
-        // Attend la fin des pushs en cours ; les pushs suivants attendent la fin du regroupement.
+        // Wait for in-flight pushes to finish; subsequent pushes wait for repack to finish.
         let exclusive = ws.lock.clone().write_owned().await;
         let packs_before = pack_count(josh_dir);
         if packs_before < self.cfg.soft_packs {
@@ -341,19 +341,16 @@ impl PackMaintenance {
         let started = Instant::now();
         let mut cmd = repack_command(&self.cfg, josh_dir);
         let outcome = match cmd.spawn() {
-            Err(e) => Err(format!("lancement de git impossible : {e}")),
+            Err(e) => Err(format!("could not spawn git: {e}")),
             Ok(child) => {
                 match tokio::time::timeout(self.cfg.repack_timeout, child.wait_with_output()).await
                 {
-                    // Délai dépassé : le processus, abandonné, est tué (`kill_on_drop`).
-                    Err(_) => Err(format!(
-                        "durée maximale de {:?} dépassée",
-                        self.cfg.repack_timeout
-                    )),
-                    Ok(Err(e)) => Err(format!("git : {e}")),
+                    // Timed out: dropped child is killed (`kill_on_drop`).
+                    Err(_) => Err(format!("timeout of {:?} exceeded", self.cfg.repack_timeout)),
+                    Ok(Err(e)) => Err(format!("git: {e}")),
                     Ok(Ok(out)) if out.status.success() => Ok(()),
                     Ok(Ok(out)) => Err(format!(
-                        "git a échoué ({}) : {}",
+                        "git failed ({}): {}",
                         out.status,
                         loggable(String::from_utf8_lossy(&out.stderr).trim(), 300)
                     )),
@@ -370,7 +367,7 @@ impl PackMaintenance {
                     packs_before,
                     packs_after,
                     duration_ms = duration.as_millis() as u64,
-                    "regroupement des paquets de josh"
+                    "josh pack repack"
                 );
                 Ok(Some(RepackReport {
                     packs_before,
@@ -383,11 +380,10 @@ impl PackMaintenance {
                 tracing::error!(
                     workspace = %workspace_id,
                     packs_before,
-                    "ALERTE entretien : regroupement des paquets de josh en échec, nouvel essai \
-                     dans {}s au plus tôt : {e}",
+                    "ALERT maintenance: josh pack repack failed, next retry in at least {}s: {e}",
                     self.retry_delay.as_secs()
                 );
-                bail!("regroupement des paquets en échec : {e}")
+                bail!("pack repack failed: {e}")
             }
         }
     }
@@ -405,7 +401,7 @@ mod tests {
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
-    /// Dossier josh factice avec `packs` fichiers de paquet, et faux `git` (script shell).
+    /// Dummy josh directory with `packs` packfiles and a fake `git` shell script.
     struct Fixture {
         root: PathBuf,
         dir: PathBuf,
@@ -426,7 +422,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("josh");
         add_packs(&dir, packs);
-        let git = root.join("faux-git");
+        let git = root.join("fake-git");
         std::fs::write(&git, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
         let cfg = MaintenanceConfig {
@@ -447,9 +443,11 @@ mod tests {
         }
     }
 
-    /// Faux `git` : `$4` est `<josh_dir>/overlay` ; regroupe en un seul paquet après `delay`.
+    /// Fake `git`: `$4` is `<josh_dir>/overlay`; repacks into a single pack after `delay`.
     fn repack_after(delay: &str) -> String {
-        format!("sleep {delay}\ncd \"$4/objects/pack\" || exit 3\nrm -f ./*.pack\n: > pack-un.pack")
+        format!(
+            "sleep {delay}\ncd \"$4/objects/pack\" || exit 3\nrm -f ./*.pack\n: > pack-one.pack"
+        )
     }
 
     #[test]
@@ -537,7 +535,7 @@ mod tests {
         let (m2, dir) = (m.clone(), f.dir.clone());
         let repack = tokio::spawn(async move { m2.maintain("a", &dir).await });
         tokio::time::sleep(Duration::from_millis(150)).await;
-        // Lecture sous le seuil dur : aucune attente.
+        // Read below hard threshold: no wait.
         let t = Instant::now();
         let read = m.enter("a", &f.dir, JoshOp::Read).await.unwrap();
         assert!(
@@ -546,7 +544,7 @@ mod tests {
             t.elapsed()
         );
         drop(read);
-        // Push : attend la fin du regroupement.
+        // Push: waits for the repack to finish.
         let t = Instant::now();
         let push = m.enter("a", &f.dir, JoshOp::Write).await.unwrap();
         assert!(
@@ -591,7 +589,7 @@ mod tests {
         let (m2, dir) = (m.clone(), fa.dir.clone());
         let repack = tokio::spawn(async move { m2.maintain("a", &dir).await });
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let other = fa.root.join("autre");
+        let other = fa.root.join("other");
         add_packs(&other, 3);
         let t = Instant::now();
         let push = m.enter("b", &other, JoshOp::Write).await.unwrap();
@@ -608,7 +606,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn git_failure_releases_the_lock() {
-        let (f, cfg) = fixture(20, "echo erreur >&2\nexit 1");
+        let (f, cfg) = fixture(20, "echo error >&2\nexit 1");
         let m = PackMaintenance::new(cfg);
         assert!(m.maintain("a", &f.dir).await.is_err());
         let t = Instant::now();
@@ -616,7 +614,7 @@ mod tests {
         drop(push);
         let _x = m.exclusive("a").await;
         assert!(t.elapsed() < Duration::from_millis(200));
-        // Pas de nouvel essai immédiat après un échec.
+        // No immediate retry after a failure.
         drop(_x);
         assert_eq!(m.maintain("a", &f.dir).await.unwrap(), None);
     }

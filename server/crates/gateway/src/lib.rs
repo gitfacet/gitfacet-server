@@ -1,9 +1,8 @@
-//! `gitacl_gateway` : passerelle Git Smart HTTP devant josh-proxy (fetch filtré et push
-//! contrôlé par identité), générique sur ses modules.
+//! `gitacl_gateway`: Git Smart HTTP gateway in front of josh-proxy (filtered fetch and
+//! identity-controlled push), generic over its pluggable modules.
 //!
-//! Chaîne de traitement (plan §2.4) : routes fixes, chemin (`RepoPath`), identité, locataire,
-//! bail josh et durcissement, droits, relais. Les binaires (`git-acl-gateway` pour l'image OSS,
-//! ou tout autre assemblage) choisissent les modules et appellent [`serve`].
+//! Processing pipeline (plan §2.4): fixed routes, path (`RepoPath`), identity, tenant,
+//! josh lease and hardening, permissions, relay. Binaries select the modules and call [`serve`].
 
 pub mod config;
 pub mod limits;
@@ -23,7 +22,7 @@ pub use limits::LimitsConfig;
 pub use proxy::App;
 pub use static_josh::StaticJosh;
 
-/// Les modules assemblés et la configuration commune.
+/// Assembled modules and shared configuration.
 pub struct Gateway<T, I, P, J> {
     pub cfg: GatewayConfig,
     pub tenants: T,
@@ -33,7 +32,7 @@ pub struct Gateway<T, I, P, J> {
     pub http: reqwest::Client,
 }
 
-/// Client HTTP vers josh : délais bornés, aucune redirection suivie (SEC-05, SEC-20).
+/// HTTP client to josh: bounded timeouts, no redirects followed (SEC-05, SEC-20).
 pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -42,8 +41,8 @@ pub fn http_client(cfg: &GatewayConfig) -> Result<reqwest::Client> {
         .build()?)
 }
 
-/// Routeur de la passerelle : `/healthz` hors limite (sonde de vie), le reste sous la limite de
-/// requêtes en cours (SEC-05).
+/// Gateway router: `/healthz` exempt from limits (liveness probe), everything else under
+/// the in-flight request limit (SEC-05).
 pub fn router<T, I, P, J>(app: Arc<App<T, I, P, J>>) -> axum::Router
 where
     T: TenantResolver + 'static,
@@ -77,13 +76,13 @@ where
         .merge(limited)
 }
 
-/// Écoute, sert, s'arrête proprement sur SIGINT et SIGTERM, puis appelle `josh.shutdown()`.
+/// Listens, serves, shuts down gracefully on SIGINT and SIGTERM, then calls `josh.shutdown()`.
 ///
-/// Avant d'écouter : dossier d'état privé (restes de pushs supprimés), durée maximale des
-/// commandes `git`. Tâche de fond : vérification du durcissement de josh sur le dépôt fixe
-/// rendu par `tenants.probe()` (mono-locataire), une sonde par seconde jusqu'au succès ; un
-/// josh non durci arrête le processus (code 2). Sans dépôt fixe (SaaS), la vérification se fait
-/// à la première utilisation de chaque josh.
+/// Before listening: prepares private state dir (removes push leftovers), configures max
+/// duration of `git` commands. Background task: probes josh hardening on the fixed repository
+/// returned by `tenants.probe()` (single-tenant), once per second until verified; an unhardened
+/// josh aborts the process (exit code 2). Without a fixed repository, verification happens on
+/// the first use of each josh instance.
 pub async fn serve<T, I, P, J>(gw: Gateway<T, I, P, J>) -> Result<()>
 where
     T: TenantResolver + 'static,
@@ -105,7 +104,7 @@ where
         tenants = app.gw.tenants.name(),
         identity = app.gw.identity.name(),
         josh = app.gw.josh.name(),
-        "git-acl prêt"
+        "git-acl ready"
     );
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(shutdown_signal())
@@ -114,7 +113,7 @@ where
     Ok(())
 }
 
-/// Arrêt propre sur SIGTERM (conteneur) ou SIGINT (terminal).
+/// Graceful shutdown on SIGTERM (container) or SIGINT (terminal).
 async fn shutdown_signal() {
     let term = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -128,5 +127,5 @@ async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term => {}
     }
-    tracing::info!("arrêt demandé : fin des requêtes en cours");
+    tracing::info!("shutdown requested: draining in-flight requests");
 }

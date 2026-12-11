@@ -1,9 +1,9 @@
-//! Module `identity-dev` : l'identité est le nom d'utilisateur HTTP Basic, sans vérification.
-//! Bancs seulement, jamais en production.
+//! `identity-dev` module: identity is the HTTP Basic username, unverified.
+//! Test suites only, never in production.
 //!
-//! `person` = nom d'utilisateur (contrôlé par `is_person_id`), `external_subject` = la même
-//! chaîne. Sans vérification d'identité, seule une écoute de boucle locale est admise, sauf
-//! `GITACL_DEV_ALLOW_REMOTE=1` (banc en conteneur, SEC-19).
+//! `person` = username (validated by `is_person_id`), `external_subject` = the same string.
+//! Without identity verification, only loopback listening is allowed unless
+//! `GITACL_DEV_ALLOW_REMOTE=1` is set (containerized test suite, SEC-19).
 
 use std::net::SocketAddr;
 
@@ -12,7 +12,7 @@ use gitacl_core::{
     is_person_id, AuthenticatedIdentity, IdentityProvider, ProtectedResourceMetadata, Verdict,
 };
 
-/// Variables du fournisseur OIDC : interdites avec `IDENTITY_PROVIDER=dev`.
+/// OIDC provider variables: forbidden with `IDENTITY_PROVIDER=dev`.
 pub const OIDC_VARS: &[&str] = &[
     "OIDC_ISSUER",
     "OIDC_AUDIENCES",
@@ -33,7 +33,7 @@ impl Dev {
         Dev
     }
 
-    /// Refuse la configuration si une variable OIDC est posée (`var` : `None` si absente ou vide).
+    /// Rejects configuration if any OIDC variable is set (`var`: `None` if absent or empty).
     pub fn check_env(var: impl Fn(&str) -> Option<String>) -> Result<()> {
         let set: Vec<&str> = OIDC_VARS
             .iter()
@@ -42,20 +42,19 @@ impl Dev {
             .collect();
         if !set.is_empty() {
             bail!(
-                "configuration invalide : variables OIDC_* interdites avec IDENTITY_PROVIDER=dev : {}",
+                "invalid configuration: OIDC_* variables are forbidden with IDENTITY_PROVIDER=dev: {}",
                 set.join(", ")
             );
         }
         Ok(())
     }
 
-    /// SEC-19 : écoute de boucle locale seulement, sauf `allow_remote`
-    /// (`GITACL_DEV_ALLOW_REMOTE=1`).
+    /// SEC-19: loopback listen only, unless `allow_remote` (`GITACL_DEV_ALLOW_REMOTE=1`).
     pub fn check_listen(listen: SocketAddr, allow_remote: bool) -> Result<()> {
         if !listen.ip().is_loopback() && !allow_remote {
             bail!(
-                "configuration invalide : IDENTITY_PROVIDER=dev écoute sur {listen} ; seule une adresse \
-                 de boucle locale est admise (GITACL_DEV_ALLOW_REMOTE=1 pour un banc en conteneur)"
+                "invalid configuration: IDENTITY_PROVIDER=dev listens on {listen}; only a loopback \
+                 address is allowed (set GITACL_DEV_ALLOW_REMOTE=1 for a containerized test suite)"
             );
         }
         Ok(())
@@ -72,10 +71,12 @@ impl IdentityProvider for Dev {
             Verdict::Person(AuthenticatedIdentity {
                 person: basic_user.to_string(),
                 external_subject: basic_user.to_string(),
+                issuer: None,
+                email: None,
             })
         } else {
             Verdict::Refused(format!(
-                "identifiant invalide : {}",
+                "invalid identifier: {}",
                 gitacl_core::loggable(basic_user, 200)
             ))
         }
@@ -102,6 +103,8 @@ mod tests {
             Verdict::Person(AuthenticatedIdentity {
                 person: "claire".into(),
                 external_subject: "claire".into(),
+                issuer: None,
+                email: None,
             })
         );
         assert!(matches!(

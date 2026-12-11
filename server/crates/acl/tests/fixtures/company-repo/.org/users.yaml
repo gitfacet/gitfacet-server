@@ -1,0 +1,16 @@
+version: 2
+users:
+  alice:
+    email: alice@example.test
+  antoine:
+    admin: true
+    email: antoine@example.test
+  bob:
+    email: bob@example.test
+  carole:
+    email: carole@example.test
+  claire:
+    email: claire@example.test
+  etienne:
+    admin: true
+    email: etienne@example.test

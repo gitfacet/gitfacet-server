@@ -3,7 +3,7 @@ name = "gitacl-tenant-single"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Mono-locataire : un seul dépôt servi, espace de travail default."
+description = "Single-tenant resolver: one served repository, default workspace."
 
 [lib]
 name = "gitacl_tenant_single"

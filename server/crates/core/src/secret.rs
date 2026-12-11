@@ -1,6 +1,6 @@
-//! Valeur secrète (jeton amont, en-tête d'autorisation) : jamais affichée par `Debug` ni
-//! `Display` (SEC-25). La valeur ne sort que par [`Secret::expose`], à l'endroit où elle est
-//! envoyée.
+//! Secret value (upstream token, authorization header): never printed by `Debug` or
+//! `Display` (SEC-25). The value only comes out through [`Secret::expose`], at the point
+//! where it is sent.
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(String);
@@ -27,8 +27,8 @@ impl std::fmt::Display for Secret {
     }
 }
 
-/// Texte venu de l'extérieur (jeton, émetteur, josh) pour un journal : échappé (`{:?}`, donc
-/// sans retour à la ligne) et tronqué à `max` caractères.
+/// External text (token, issuer, josh) formatted safely for logs: escaped (`{:?}`, so
+/// no newlines) and truncated to `max` characters.
 pub fn loggable(text: &str, max: usize) -> String {
     let cut: String = text.chars().take(max).collect();
     if text.chars().count() > max {
@@ -38,8 +38,8 @@ pub fn loggable(text: &str, max: usize) -> String {
     }
 }
 
-/// Sortie de `git` destinée au journal de niveau `debug` : identifiants des adresses
-/// (`://utilisateur:jeton@` → `://…@`) et valeur de tout en-tête `Authorization` masqués.
+/// `git` output destined for `debug` logs: URL credentials (`://user:token@` → `://…@`)
+/// and any `Authorization` header value are redacted.
 pub fn mask_credentials(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (i, line) in text.split('\n').enumerate() {
@@ -87,17 +87,17 @@ mod tests {
 
     #[test]
     fn loggable_escapes_and_truncates() {
-        assert_eq!(loggable("k1\r\nINJECTE", 200), "\"k1\\r\\nINJECTE\"");
+        assert_eq!(loggable("k1\r\nINJECTED", 200), "\"k1\\r\\nINJECTED\"");
         assert_eq!(loggable("abcdef", 3), "\"abc\"…");
         assert!(!loggable("a\nb", 10).contains('\n'));
     }
 
     #[test]
     fn credentials_are_masked() {
-        let raw = "fatal: unable to access 'http://svc:jeton-x@127.0.0.1:8000/o/r.git/'\n\
-                   > Authorization: Basic c3ZjOmpldG9u\nremote: Write access to repository not granted";
+        let raw = "fatal: unable to access 'http://svc:token-x@127.0.0.1:8000/o/r.git/'\n\
+                   > Authorization: Basic c3ZjOnRva2Vu\nremote: Write access to repository not granted";
         let m = mask_credentials(raw);
-        assert!(!m.contains("jeton-x") && !m.contains("c3ZjOmpldG9u"), "{m}");
+        assert!(!m.contains("token-x") && !m.contains("c3ZjOnRva2Vu"), "{m}");
         assert!(m.contains("http://…@127.0.0.1:8000/o/r.git/"), "{m}");
         assert!(m.contains("Write access to repository not granted"));
         assert_eq!(

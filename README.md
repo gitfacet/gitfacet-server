@@ -1,43 +1,42 @@
 # gitfacet-server
 
-**Un seul dépôt Git d'entreprise, et chacun ne voit que les dossiers auxquels il a droit.**
-gitfacet-server est une passerelle placée devant votre dépôt GitHub : chaque personne clone,
-tire et pousse avec le vrai `git`, mais reçoit une version filtrée du dépôt (fichiers,
-historique et messages de commit compris), calculée à partir de fichiers de droits rangés dans
-le dépôt lui-même.
+**One company Git repository, and everyone sees only the folders they are authorized to access.**
+gitfacet-server is a gateway placed in front of your GitHub repository: everyone clones, pulls,
+and pushes with standard `git`, receiving a filtered view of the repository (files, history,
+and commit messages included), computed from permission files stored inside the repository
+itself.
 
-Ce dépôt contient tout ce qu'il faut pour l'héberger soi-même : le serveur, la CLI `gfct` et
-l'image Docker. Licence MIT.
+This repository contains everything needed to self-host: the server, the `gfct` CLI, and the
+Docker image. MIT License.
 
-## Comment ça marche
+## How it works
 
 ```text
-git (alice) ──HTTPS──▶ passerelle ──adresse épinglée @H + filtre──▶ josh-proxy durci ──▶ dépôt amont (GitHub)
+git (alice) ──HTTPS──▶ gateway ──pinned @H + filter──▶ hardened josh-proxy ──▶ upstream repo (GitHub)
                          │
-                         ├─ identité : qui est-ce ? (OpenID Connect)
-                         ├─ droits   : .org/ et **/.permissions lus au commit H
-                         └─ vue      : filtre propre à alice, historique coupé à ses octrois
+                         ├─ identity: who is it? (OpenID Connect)
+                         ├─ rules   : .org/ and **/.permissions read at commit H
+                         └─ view    : alice's own filter, history trimmed to her grants
 ```
 
-1. **Les droits vivent dans le dépôt.** `.org/admins.yaml` (super-admins),
-   `.org/groups/<nom>.yaml` (groupes) et un `.permissions` par dossier (`read`, `write`,
+1. **Permissions live in the repo.** `.org/users.yaml` (required directory of people; `admin: true` marks the super-admins),
+   `.org/groups/<name>.yaml` (groups), and one `.permissions` per folder (`read`, `write`,
    `admin`).
-2. **Une vue par personne.** [josh-proxy](https://github.com/josh-project/josh) calcule une
-   chaîne de commits Git valides qui ne contient que ce que la personne peut lire. La passerelle
-   lit la tête `H` et les règles à ce même commit : un commit qui ferme un dossier n'est jamais
-   servi avec les anciennes règles.
-3. **Push contrôlé.** Un push est accepté ou refusé en entier, selon les droits d'écriture de
-   son auteur ; un refus ne révèle jamais un chemin caché.
+2. **One view per person.** [josh-proxy](https://github.com/josh-project/josh) computes a valid
+   Git commit chain containing only what the person can read. The gateway reads HEAD `H` and
+   the rules at that exact commit: a commit closing a folder is never served with old rules.
+3. **Controlled push.** A push is accepted or rejected atomically according to its author's
+   write permissions; a refusal never leaks a hidden path.
 
-Détail du comportement et de toutes les variables : [`server/README.md`](server/README.md).
+Full behavior and variable reference: [`server/README.md`](server/README.md).
 
-## Démarrage rapide avec Docker
+## Quick start with Docker
 
-L'image est publique : `ghcr.io/gitfacet/gitfacet-server`. Elle contient la passerelle et
-josh-proxy durci, tourne sans privilège (utilisateur 2001) et écoute sur le port 8080.
+The image is public: `ghcr.io/gitfacet/gitfacet-server`. It includes the gateway and hardened
+josh-proxy, runs unprivileged (user 2001), and listens on port 8080.
 
-Essai local, sans fournisseur d'identité (le nom d'utilisateur de l'adresse sert d'identité,
-**sans aucune vérification** : jamais sur un réseau partagé) :
+Local trial without an identity provider (the URL username is used as identity **with no
+verification**: never on a shared network):
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 \
@@ -48,64 +47,63 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 git clone http://claire:x@127.0.0.1:8080/etdej/git-acl-demo.git
 ```
 
-Déploiement réel, avec Docker Compose :
+Real deployment with Docker Compose:
 
 ```bash
-cp git-acl.example.env git-acl.local.env    # puis remplir (fichier ignoré par Git)
+cp git-acl.example.env git-acl.local.env    # fill in (git-ignored)
 GITACL_IMAGE=ghcr.io/gitfacet/gitfacet-server:latest docker compose up
 ```
 
-Réglages à fournir dans `git-acl.local.env` :
+Settings to provide in `git-acl.local.env`:
 
-| Variable | Rôle |
+| Variable | Role |
 |---|---|
-| `GITHUB_REPO` | Dépôt protégé, sous la forme `propriétaire/dépôt`. |
-| `GITHUB_TOKEN` | Jeton de service ayant accès à ce dépôt (lecture, et écriture pour le push). |
-| `OIDC_ISSUER` | Adresse de votre fournisseur d'identité OpenID Connect (Google, Clerk, Keycloak…). |
-| `OIDC_AUDIENCES` ou `OIDC_CLI_CLIENT_ID` | Destinataires admis pour les jetons d'identité. |
-| `ORG_DOMAIN` ou `OIDC_ORG_ID` | Qui est accepté : un domaine d'adresses email, ou une organisation. |
-| `PUBLIC_URL` | Adresse publique de la passerelle, en https. |
+| `GITHUB_REPO` | Protected repository, in `owner/repo` form. |
+| `GITHUB_TOKEN` | Service token with access to that repository (read, plus write for push). |
+| `OIDC_ISSUER` | URL of your OpenID Connect identity provider (Google, Clerk, Keycloak...). |
+| `OIDC_AUDIENCES` or `OIDC_CLI_CLIENT_ID` | Allowed audiences for ID tokens. |
+| `ORG_DOMAIN` or `OIDC_ORG_ID` | Who is accepted: an email domain or an organization ID. |
+| `PUBLIC_URL` | Public https URL of the gateway. |
 
-`docker-compose.yml` applique le durcissement recommandé : système de fichiers en lecture
-seule, aucune capacité, aucun gain de privilège, `/tmp` en mémoire et non exécutable.
+`docker-compose.yml` applies recommended hardening: read-only root filesystem, all capabilities
+dropped, no new privileges, non-executable in-memory `/tmp`.
 
-Sur Railway : `railway.toml` construit le `Dockerfile` de la racine ; les mêmes variables se
-règlent dans le service.
+On Railway: `railway.toml` builds the root `Dockerfile`; set the same variables in the service.
 
-## Se connecter avec `gfct`
+## Sign in with `gfct`
 
 ```bash
 cargo install --path cli
-gfct auth login --url https://git.exemple.test
-git clone https://git.exemple.test/acme/company-brain.git
+gfct auth login --url https://git.example.test
+git clone https://git.example.test/acme/company-brain.git
 ```
 
-`gfct` ouvre la connexion d'entreprise dans le navigateur, garde le jeton sur le poste
-(lisible par son seul propriétaire) et configure `git` pour l'utiliser sur cette seule adresse.
-Détails : [`cli/README.md`](cli/README.md).
+`gfct` opens corporate sign-in in the browser, stores the token locally (readable only by its
+owner), and configures `git` to use it for that origin only.
+Details: [`cli/README.md`](cli/README.md).
 
-## Construire depuis les sources
+## Build from source
 
 ```bash
-docker build -t gitfacet-server .               # image complète
-(cd server && cargo test --locked)              # serveur
+docker build -t gitfacet-server .               # full image
+(cd server && cargo test --locked)              # server
 (cd cli && cargo test --locked)                 # CLI
 ```
 
-Les versions de Rust et de josh-proxy sont épinglées par empreinte dans `versions.env`.
+Rust and josh-proxy versions are pinned by digest in `versions.env`.
 
-## Vérifier l'image : signature et provenance
+## Verify the image: signature and provenance
 
-Chaque image publiée est construite par l'intégration continue de ce dépôt, depuis un commit de
-`main` ou une étiquette `vX.Y.Z`, et porte une attestation de provenance signée (Sigstore). Pour
-vérifier qu'une image vient bien de ce dépôt, avec la CLI GitHub :
+Every published image is built by this repository's CI from a commit on `main` or a `vX.Y.Z`
+tag, and carries a signed provenance attestation (Sigstore). To verify an image with the GitHub
+CLI:
 
 ```bash
 gh attestation verify oci://ghcr.io/gitfacet/gitfacet-server:latest \
   --repo gitfacet/gitfacet-server
 ```
 
-Le commit construit est écrit dans l'image :
+The built commit is recorded in the image:
 
 ```bash
 docker pull ghcr.io/gitfacet/gitfacet-server:latest
@@ -113,33 +111,32 @@ docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revis
   ghcr.io/gitfacet/gitfacet-server:latest
 ```
 
-L'inventaire des composants (SBOM) et la provenance de construction sont joints à l'image :
+The Software Bill of Materials (SBOM) and build provenance are attached to the image:
 
 ```bash
 docker buildx imagetools inspect ghcr.io/gitfacet/gitfacet-server:latest --format '{{ json .SBOM }}'
 docker buildx imagetools inspect ghcr.io/gitfacet/gitfacet-server:latest --format '{{ json .Provenance }}'
 ```
 
-En production, épingler l'image par son empreinte (`ghcr.io/gitfacet/gitfacet-server@sha256:…`)
-plutôt que par `latest`. Si une copie est publiée sur Docker Hub, elle porte la même empreinte.
+In production, pin the image by digest (`ghcr.io/gitfacet/gitfacet-server@sha256:...`) rather
+than `latest`. If a mirror is published on Docker Hub, it shares the same digest.
 
-## Contenu du dépôt
+## Repository contents
 
-| Chemin | Contenu |
+| Path | Contents |
 |---|---|
-| [`server/`](server/README.md) | Passerelle Rust : `crates/acl` (droits), `crates/core`, `crates/gateway` (binaire `git-acl-gateway`) et les modules d'identité, d'accès à l'amont et de lecture des règles. |
-| [`cli/`](cli/README.md) | CLI `gfct` : connexion et assistant d'identifiants de `git`. |
-| `Dockerfile`, `entrypoint.sh`, `versions.env` | Image : passerelle + josh-proxy durci. |
-| `docker-compose.yml`, `git-acl.example.env`, `railway.toml` | Exemples de déploiement. |
-| `tests/` | Faux fournisseur d'identité utilisé par les tests de la CLI. |
-| `deny.toml` | Politique des dépendances (licences, avis de sécurité). |
-| `PUBLIC_MANIFEST.json` | Empreinte de l'arbre publié (`oss_tree_sha256`), commit de l'arbre de développement dont il est tiré (`source_commit`) et versions épinglées. |
+| [`server/`](server/README.md) | Rust gateway: `crates/acl` (permissions), `crates/core`, `crates/gateway` (`git-acl-gateway` binary), and modules for identity, upstream access, and rule loading. |
+| [`cli/`](cli/README.md) | `gfct` CLI: sign-in and Git credential helper. |
+| `Dockerfile`, `entrypoint.sh`, `versions.env` | Image: gateway + hardened josh-proxy. |
+| `docker-compose.yml`, `git-acl.example.env`, `railway.toml` | Deployment examples. |
+| `tests/` | Mock identity provider used by CLI integration tests. |
+| `deny.toml` | Dependency policy (licenses, security advisories). |
+| `PUBLIC_MANIFEST.json` | Hash of the published tree (`oss_tree_sha256`), source development commit (`source_commit`), and pinned versions. |
 
-## Sécurité
+## Security
 
-Pour signaler une faille : [`SECURITY.md`](SECURITY.md) (signalement privé, jamais de ticket
-public).
+To report a vulnerability: [`SECURITY.md`](SECURITY.md) (private report, never a public issue).
 
-## Licence
+## License
 
 [MIT](LICENSE).

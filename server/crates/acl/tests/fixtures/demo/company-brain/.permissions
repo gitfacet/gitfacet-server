@@ -1,5 +1,5 @@
 version: 2
-# Toute modification de la skill passe par une PR.
+# Every change to the skill goes through a PR.
 push_mode: pr
 grants:
   "@dev": write

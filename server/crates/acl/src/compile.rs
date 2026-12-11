@@ -1,24 +1,24 @@
-//! Compilation de l'ACL en filtre Josh pour un utilisateur (docs/permissions-spec.md §6).
+//! Compilation of an ACL into a Josh filter for a user (docs/permissions-spec.md §6).
 //!
-//! Seuls les `.permissions` et `.org/` sont nécessaires, pas la liste des fichiers :
-//! la visibilité d'un chemin ne dépend que du `.permissions` le plus proche et des
-//! entrées `files:`. Les règles appliquent l'ACL de `HEAD` à tout l'historique
-//! (comportement `history_on_grant: full`, cf. docs/plan-passerelle-fetch.md §4).
+//! Only `.permissions` and `.org/` files are needed, not the list of repository files:
+//! a path's visibility depends only on the nearest `.permissions` and `files:` entries.
+//! Rules apply the `HEAD` ACL across the whole history (`history_on_grant: full` behavior,
+//! see docs/plan-passerelle-fetch.md §4).
 
 use std::collections::BTreeMap;
 
 use crate::model::Acl;
 use crate::resolve::parent_dir;
 
-/// Filtre qui sélectionne uniquement les règles : utilisé par la passerelle pour charger l'ACL.
+/// Filter selecting only permission files: used by the gateway to load the ACL.
 pub const ACL_FILTER: &str = ":[::**/.permissions,::.org/]";
 
-/// Filtre identité de Josh (tout le dépôt).
+/// Josh identity filter (the entire repository).
 pub const ALL: &str = ":/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileError {
-    /// Un chemin de règle contient un caractère qu'on ne sait pas écrire dans un filtre.
+    /// A rule path contains a character that cannot be safely written into a filter.
     UnsafePath(String),
 }
 
@@ -26,7 +26,7 @@ impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CompileError::UnsafePath(p) => {
-                write!(f, "chemin non représentable dans un filtre Josh : {p:?}")
+                write!(f, "path cannot be represented in a Josh filter: {p:?}")
             }
         }
     }
@@ -34,15 +34,15 @@ impl std::fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// Un élément de la composition : un dossier ou un fichier inclus, avec ses exclusions.
+/// An element of the composition: an included folder or file, with its exclusions.
 pub(crate) struct Item {
-    /// `""` pour la racine, `d/` pour un dossier, `d/f` pour un fichier.
+    /// `""` for root, `d/` for a folder, `d/f` for a file.
     pub(crate) include: String,
     pub(crate) excludes: Vec<String>,
 }
 
-/// On refuse plutôt que d'échapper : un échappement raté pourrait élargir la vue.
-/// Public : le contrôle du push applique la même liste blanche (SEC-14).
+/// Reject rather than escape: a botched escape could widen the view.
+/// Public: push validation applies the same allowlist (SEC-14).
 pub fn check(path: &str) -> Result<(), CompileError> {
     let ok = path
         .chars()
@@ -62,19 +62,19 @@ pub(crate) fn join(dir: &str, name: &str) -> String {
     }
 }
 
-/// Arbre des cellules : dossiers à droits propres (racine comprise) et entrées `files:`.
-/// Une cellule est un dossier de l'arbre moins ses sous-dossiers de l'arbre et ses fichiers
-/// surchargés ; tous ses chemins ont le même rôle dans un état des droits donné.
+/// Cell tree: folders with their own rules (including root) and `files:` entries.
+/// A cell is a folder in the tree minus its child folders in the tree and its overridden
+/// files; all paths in a cell share the same role in a given permission state.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CellTree {
-    /// Dossier → sous-dossiers de l'arbre dont il est le plus proche ancêtre dans l'arbre.
+    /// Folder → child folders in the tree whose nearest ancestor in the tree is this folder.
     children: BTreeMap<String, Vec<String>>,
-    /// Dossier → noms des fichiers qui y ont une entrée `files:`.
+    /// Folder → file names that have a `files:` entry here.
     files: BTreeMap<String, Vec<String>>,
 }
 
 impl CellTree {
-    /// Arbre construit sur un ensemble de dossiers (`""` = racine) et d'entrées `files:`.
+    /// Tree built over a set of folders (`""` = root) and `files:` entries.
     pub(crate) fn new<'a>(
         dirs: impl IntoIterator<Item = &'a str>,
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -107,7 +107,7 @@ impl CellTree {
         }
     }
 
-    /// Chemins de toutes les cellules : dossiers (`""`, `a`, `a/b`) et fichiers (`a/f`).
+    /// Paths of all cells: folders (`""`, `a`, `a/b`) and files (`a/f`).
     pub(crate) fn cells(&self) -> (Vec<String>, Vec<String>) {
         let mut dirs = vec![String::new()];
         dirs.extend(self.children.values().flatten().cloned());
@@ -119,7 +119,7 @@ impl CellTree {
         (dirs, files)
     }
 
-    /// Éléments de la composition pour une visibilité donnée des dossiers et des fichiers.
+    /// Composition items for a given visibility of folders and files.
     pub(crate) fn items(
         &self,
         vis_dir: &dyn Fn(&str) -> bool,
@@ -130,7 +130,7 @@ impl CellTree {
         Ok(items)
     }
 
-    /// `open` : index de l'élément qui inclut déjà ce dossier, s'il est visible par héritage de vue.
+    /// `open`: index of the item already including this folder, if visible via view inheritance.
     fn walk(
         &self,
         vis_dir: &dyn Fn(&str) -> bool,
@@ -156,8 +156,8 @@ impl CellTree {
                 Some(items.len() - 1)
             }
             (false, Some(i)) => {
-                // Chemin caché sans barre finale (D23) : exclut aussi un fichier qui porterait
-                // ce nom, que josh pourrait sinon écrire par-dessus le dossier caché.
+                // Hidden path without trailing slash (D23): also excludes a file with the same
+                // name, which josh could otherwise write over the hidden folder.
                 let path = dir.to_string();
                 check(&path)?;
                 items[i].excludes.push(path);
@@ -193,7 +193,7 @@ impl CellTree {
 }
 
 impl Acl {
-    /// Arbre des cellules de ce seul état des droits.
+    /// Cell tree for this single permission state.
     pub(crate) fn cell_tree(&self) -> CellTree {
         CellTree::new(
             self.perms.keys().map(String::as_str),
@@ -203,9 +203,9 @@ impl Acl {
         )
     }
 
-    /// Filtre Josh de la vue de `user`. `Ok(None)` : l'utilisateur ne voit rien.
-    /// Droits de cet état appliqués à tout l'historique ; la coupure dans le temps est
-    /// calculée par [`crate::RightsHistory::view`].
+    /// Josh filter for `user`'s view. `Ok(None)`: user sees nothing.
+    /// Applies this state's permissions across the whole history; time-based cutoffs are
+    /// computed by [`crate::RightsHistory::view`].
     pub fn compile(&self, user: &str) -> Result<Option<String>, CompileError> {
         if self.is_admin(user) {
             return Ok(Some(ALL.to_string()));

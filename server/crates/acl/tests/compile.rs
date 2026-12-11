@@ -1,5 +1,5 @@
-//! Tests sur les règles réelles de etdej/git-acl-demo (copiées dans fixtures/demo)
-//! et sur tests/fixtures/company-repo.
+//! Tests against the real rules from etdej/git-acl-demo (copied in fixtures/demo)
+//! and tests/fixtures/company-repo. Role cases mirror the web explorer ACL tests.
 
 use std::path::Path;
 
@@ -95,8 +95,8 @@ fn demo_filters() {
         f("julien").as_deref(),
         Some(":[:/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob],::direction/annonce-reorg.md]")
     );
-    // @all intégré : une identité absente de tous les fichiers lit ce que lit @all, même si
-    // l'ancien .org/groups/all.yaml ne la cite pas (fichier ignoré).
+    // Built-in @all: an identity absent from all files reads what @all reads, even if
+    // the legacy .org/groups/all.yaml does not list it (file ignored).
     assert_eq!(
         f("mallory").as_deref(),
         Some(":/:exclude[::direction,::rh/grille-salaires.md,::rh/confidentiel,::users/alice,::users/bob]")
@@ -125,32 +125,38 @@ fn compile_is_deterministic() {
     }
 }
 
+/// Rules plus a directory that declares every name these tests cite.
 fn parse(files: &[(&str, &str)]) -> Result<Acl, acl::AclErrors> {
-    Acl::from_files(files.iter().copied())
+    const USERS: &str =
+        "version: 2\nusers:\n  bob:\n    sub: b\n  carl:\n    admin: true\n    sub: c\n";
+    Acl::from_files(std::iter::once((".org/users.yaml", USERS)).chain(files.iter().copied()))
 }
 
 #[test]
 fn rejects_invalid_rules() {
-    // Clé inconnue : une ancienne version ne doit pas ignorer une restriction en silence.
+    // Unknown key: an older version must never silently ignore a restriction.
     assert!(parse(&[(".permissions", "version: 2\ndeny:\n  bob: read\n")]).is_err());
-    // Groupe inexistant.
+    // Non-existent group.
     assert!(parse(&[(".permissions", "version: 1\ngrants:\n  \"@ghost\": read\n")]).is_err());
-    // files: exige version 2.
+    // files: requires version 2.
     assert!(parse(&[(
         "a/.permissions",
         "version: 1\nfiles:\n  x.md:\n    grants: {}\n"
     )])
     .is_err());
-    // Glob interdit dans files.
+    // Glob forbidden in files.
     assert!(parse(&[(
         "a/.permissions",
         "version: 2\nfiles:\n  \"*.md\":\n    inherit: false\n"
     )])
     .is_err());
-    // Rôle inconnu.
+    // Unknown role.
     assert!(parse(&[(".permissions", "version: 1\ngrants:\n  bob: owner\n")]).is_err());
-    // YAML vide.
-    assert!(parse(&[(".permissions", "# rien\n")]).is_err());
+    // Empty YAML.
+    assert!(parse(&[(".permissions", "# nothing\n")]).is_err());
+    // The directory itself is required.
+    assert!(Acl::from_files([(".permissions", "version: 2\ngrants:\n  bob: read\n")]).is_err());
+    assert!(parse(&[(".permissions", "version: 2\ngrants:\n  bob: read\n")]).is_ok());
 }
 
 #[test]

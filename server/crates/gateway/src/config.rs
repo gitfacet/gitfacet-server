@@ -1,5 +1,5 @@
-//! Configuration de la passerelle par variables d'environnement (ce qui ne dépend d'aucun
-//! module : écoute, dossier d'état, adresse publique, tailles, limites).
+//! Gateway configuration from environment variables (module-independent settings:
+//! listen address, state directory, public URL, size limits, resource limits).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,25 +9,25 @@ use gitacl_core::private_dir;
 
 use crate::limits::LimitsConfig;
 
-/// Taille maximale d'un fichier par défaut : 100 Mio.
+/// Default maximum file size: 100 MiB.
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 104_857_600;
-/// Taille maximale d'un push par défaut : 256 Mio (SEC-04).
+/// Default maximum push size: 256 MiB (SEC-04).
 pub const DEFAULT_MAX_PUSH_BYTES: u64 = 268_435_456;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
-    /// `GITACL_LISTEN`, sinon `0.0.0.0:$PORT`, sinon `0.0.0.0:8080`.
+    /// `GITACL_LISTEN`, else `0.0.0.0:$PORT`, else `0.0.0.0:8080`.
     pub listen: SocketAddr,
-    /// `GITACL_STATE_DIR` : dossier privé (dépôts temporaires des pushs, copies des règles).
+    /// `GITACL_STATE_DIR`: private directory (temporary push repos, rule clones).
     pub state_dir: PathBuf,
-    /// `PUBLIC_URL` : origine publique, sans `/` final. Seule source de l'adresse annoncée par la
-    /// découverte (jamais l'en-tête `Host`, SEC-13).
+    /// `PUBLIC_URL`: public origin, without trailing `/`. Sole source of the URL advertised
+    /// by discovery (never derived from the `Host` header, SEC-13).
     pub public_url: Option<String>,
-    /// `GITACL_MAX_FILE_BYTES` (100 Mio par défaut, limite de GitHub).
+    /// `GITACL_MAX_FILE_BYTES` (default 100 MiB, GitHub limit).
     pub max_file_bytes: u64,
-    /// `GITACL_MAX_PUSH_BYTES` (256 Mio par défaut).
+    /// `GITACL_MAX_PUSH_BYTES` (default 256 MiB).
     pub max_push_bytes: u64,
-    /// Limites de ressources (pushs simultanés, connexions, durées, débit).
+    /// Resource limits (concurrent pushes, connections, timeouts, rate limit).
     pub limits: LimitsConfig,
 }
 
@@ -36,7 +36,7 @@ impl GatewayConfig {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// Configuration à partir d'une fonction de lecture des variables (tests).
+    /// Configuration from an environment lookup function (tests).
     pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let var = |name: &str| get(name).filter(|v| !v.is_empty());
         let listen = match (var("GITACL_LISTEN"), var("PORT")) {
@@ -49,14 +49,14 @@ impl GatewayConfig {
                 None => Ok(default),
                 Some(v) => match v.trim().parse::<u64>() {
                     Ok(n) if n > 0 => Ok(n),
-                    _ => bail!("{name} invalide : {v:?} (nombre d'octets attendu)"),
+                    _ => bail!("invalid {name}: {v:?} (positive byte count expected)"),
                 },
             }
         };
         Ok(GatewayConfig {
             listen: listen
                 .parse()
-                .with_context(|| format!("adresse d'écoute invalide : {listen:?}"))?,
+                .with_context(|| format!("invalid listen address: {listen:?}"))?,
             state_dir: var("GITACL_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| std::env::temp_dir().join("git-acl")),
@@ -67,22 +67,22 @@ impl GatewayConfig {
         })
     }
 
-    /// Dossier d'état privé (SEC-20) : créé ou ramené en 0700, refusé s'il est un lien
-    /// symbolique ou appartient à un autre utilisateur. Les restes de pushs d'une exécution
-    /// précédente (`pushes/`) sont supprimés (SEC-05). Appelée par [`crate::serve`].
+    /// Private state directory (SEC-20): created or tightened to 0700, refused if it is a
+    /// symlink or owned by another user. Leftovers from interrupted pushes (`pushes/`) are
+    /// removed (SEC-05). Called by [`crate::serve`].
     pub fn prepare_state_dir(&self) -> Result<()> {
         private_dir(&self.state_dir)?;
         let pushes = self.state_dir.join("pushes");
         if let Ok(meta) = std::fs::symlink_metadata(&pushes) {
             if meta.file_type().is_symlink() {
-                bail!("{} est un lien symbolique : refusé", pushes.display());
+                bail!("{} is a symlink: refused", pushes.display());
             }
             let r = if meta.is_dir() {
                 std::fs::remove_dir_all(&pushes)
             } else {
                 std::fs::remove_file(&pushes)
             };
-            r.with_context(|| format!("nettoyage de {}", pushes.display()))?;
+            r.with_context(|| format!("cleaning {}", pushes.display()))?;
         }
         private_dir(&pushes)
     }
@@ -144,7 +144,7 @@ mod tests {
         c.prepare_state_dir().unwrap();
         let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&c.state_dir), 0o700);
-        // Restes d'un push interrompu : supprimés au démarrage.
+        // Leftovers from an interrupted push: removed at startup.
         std::fs::create_dir_all(c.state_dir.join("pushes/123-0-1/objects")).unwrap();
         c.prepare_state_dir().unwrap();
         assert_eq!(
@@ -154,13 +154,13 @@ mod tests {
             0
         );
         assert_eq!(mode(&c.state_dir.join("pushes")), 0o700);
-        // Droits trop larges : ramenés à 0700.
+        // Overly permissive mode: tightened to 0700.
         std::fs::set_permissions(&c.state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         c.prepare_state_dir().unwrap();
         assert_eq!(mode(&c.state_dir), 0o700);
-        // Lien symbolique : refus.
-        std::os::unix::fs::symlink(&c.state_dir, root.join("lien")).unwrap();
-        c.state_dir = root.join("lien");
+        // Symlink: refused.
+        std::os::unix::fs::symlink(&c.state_dir, root.join("link")).unwrap();
+        c.state_dir = root.join("link");
         assert!(c.prepare_state_dir().is_err());
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,6 +1,6 @@
-# Exceptions de trivy pour l'image (failles hautes et critiques corrigeables).
-# Une ligne par identifiant, précédée d'un commentaire : date d'ajout, raison, date de revue
-# (90 jours au plus). Jamais d'exception pour une faille corrigeable : mettre l'image à niveau.
+# Trivy exceptions for the image (fixable HIGH/CRITICAL vulnerabilities).
+# One ID per line, preceded by a comment: date added, reason, review date (90 days max).
+# Never add an exception for a fixable vulnerability: upgrade the image instead.
 #
-# Aucune exception : les paquets Alpine de l'image de base sont mis à niveau dans le Dockerfile,
-# les failles sans correctif sont écartées par --ignore-unfixed.
+# No exceptions: base image Alpine packages are upgraded in the Dockerfile,
+# and unfixed vulnerabilities are filtered out via --ignore-unfixed.

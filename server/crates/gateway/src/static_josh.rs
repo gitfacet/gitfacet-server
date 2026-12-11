@@ -1,10 +1,10 @@
-//! `StaticJosh` : un josh fixe, joint par `GITACL_JOSH_URL`, pour l'image OSS.
+//! `StaticJosh`: a fixed josh reached via `GITACL_JOSH_URL`, for the OSS image.
 //!
-//! Entretien des paquets (#16) si `GITACL_JOSH_DIR` est défini (repli : ancien nom
-//! `GITACL_JOSH_LOCAL_DIR`) : chaque bail prend une garde de [`PackMaintenance`] sur un espace de
-//! travail unique, `static` (un seul dépôt interne de josh, quel que soit le dépôt servi).
-//! Sans ce dossier (josh dans un autre conteneur), aucun entretien : un avertissement au
-//! démarrage le rappelle.
+//! Pack maintenance (#16) when `GITACL_JOSH_DIR` is set (fallback: legacy name
+//! `GITACL_JOSH_LOCAL_DIR`): each lease acquires a [`PackMaintenance`] guard on a single
+//! workspace, `static` (one internal josh repo regardless of served repository).
+//! Without this directory (josh in another container), no maintenance: a startup warning
+//! logs this.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -17,9 +17,9 @@ use gitacl_core::{
     JOSH_UNSAFE,
 };
 
-/// Adresse de josh par défaut (conteneur tout-en-un).
+/// Default josh URL (all-in-one container).
 pub const DEFAULT_JOSH_URL: &str = "http://127.0.0.1:8000";
-/// Espace de travail de l'entretien : un seul josh, un seul dépôt interne.
+/// Maintenance workspace name: one josh, one internal repo.
 pub const STATIC_WORKSPACE: &str = "static";
 
 pub struct StaticJosh {
@@ -42,7 +42,7 @@ impl StaticJosh {
         let url = var("GITACL_JOSH_URL").unwrap_or_else(|| DEFAULT_JOSH_URL.into());
         let url = url.trim().trim_end_matches('/').to_string();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            bail!("GITACL_JOSH_URL invalide : {url:?} (adresse http:// ou https:// attendue)");
+            bail!("invalid GITACL_JOSH_URL: {url:?} (http:// or https:// URL expected)");
         }
         let dir = var("GITACL_JOSH_DIR")
             .or_else(|| var("GITACL_JOSH_LOCAL_DIR"))
@@ -52,11 +52,11 @@ impl StaticJosh {
                 josh_dir = %d.display(),
                 soft = maintenance.config().soft_packs,
                 hard = maintenance.config().hard_packs,
-                "entretien automatique des paquets de josh actif"
+                "automatic josh pack maintenance enabled"
             ),
             None => tracing::warn!(
-                "GITACL_JOSH_DIR absent : aucun entretien des paquets de josh par la passerelle \
-                 (josh externe : à entretenir à part)"
+                "GITACL_JOSH_DIR unset: gateway will not maintain josh packfiles \
+                 (external josh: maintain separately)"
             ),
         }
         Ok(StaticJosh::new(url, dir, maintenance))
@@ -79,7 +79,7 @@ impl StaticJosh {
         self.dir.as_deref()
     }
 
-    /// État du durcissement partagé par tous les baux.
+    /// Hardening state shared across all leases.
     pub fn hardening(&self) -> Arc<AtomicU8> {
         self.hardening.clone()
     }
@@ -92,7 +92,7 @@ impl JoshRuntime for StaticJosh {
 
     async fn lease(&self, _tenant: &TenantContext, op: JoshOp) -> Result<JoshLease, JoshError> {
         if self.hardening.load(Ordering::SeqCst) == JOSH_UNSAFE {
-            return Err(JoshError::Unavailable("josh-proxy non durci".into()));
+            return Err(JoshError::Unavailable("unhardened josh-proxy".into()));
         }
         let lease = JoshLease::new(self.base_url.clone(), self.hardening.clone());
         match &self.dir {
@@ -108,7 +108,7 @@ impl JoshRuntime for StaticJosh {
         }
     }
 
-    /// Prêt : durcissement vérifié, et dépôt interne sous le seuil dur de paquets.
+    /// Ready: hardening verified, and internal repo below the hard pack threshold.
     async fn is_ready(&self) -> bool {
         if self.hardening.load(Ordering::SeqCst) != JOSH_HARDENED {
             return false;
@@ -117,7 +117,7 @@ impl JoshRuntime for StaticJosh {
             Some(dir) => {
                 let packs = pack_count(dir);
                 if packs >= self.maintenance.config().hard_packs {
-                    tracing::warn!(packs, "dépôt interne de josh trop fragmenté");
+                    tracing::warn!(packs, "josh internal repo too fragmented");
                     return false;
                 }
                 true
@@ -126,7 +126,7 @@ impl JoshRuntime for StaticJosh {
         }
     }
 
-    /// Rien à arrêter : josh est lancé par l'image (`entrypoint.sh`) ou à part.
+    /// Nothing to stop: josh is started by the image (`entrypoint.sh`) or externally.
     async fn shutdown(&self) {}
 }
 
@@ -164,21 +164,21 @@ mod tests {
             m(),
             lookup(&[
                 ("GITACL_JOSH_URL", "http://josh:8000/"),
-                ("GITACL_JOSH_LOCAL_DIR", "/ancien"),
+                ("GITACL_JOSH_LOCAL_DIR", "/legacy"),
             ]),
         )
         .unwrap();
         assert_eq!(j.base_url(), "http://josh:8000");
-        assert_eq!(j.josh_dir(), Some(std::path::Path::new("/ancien")));
+        assert_eq!(j.josh_dir(), Some(std::path::Path::new("/legacy")));
         let j = StaticJosh::from_lookup(
             m(),
             lookup(&[
-                ("GITACL_JOSH_DIR", "/nouveau"),
-                ("GITACL_JOSH_LOCAL_DIR", "/ancien"),
+                ("GITACL_JOSH_DIR", "/new"),
+                ("GITACL_JOSH_LOCAL_DIR", "/legacy"),
             ]),
         )
         .unwrap();
-        assert_eq!(j.josh_dir(), Some(std::path::Path::new("/nouveau")));
+        assert_eq!(j.josh_dir(), Some(std::path::Path::new("/new")));
         assert!(StaticJosh::from_lookup(m(), lookup(&[("GITACL_JOSH_URL", "file:///x")])).is_err());
     }
 

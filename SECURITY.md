@@ -1,36 +1,35 @@
-# Politique de sécurité
+# Security Policy
 
-## Signaler une faille
+## Reporting a vulnerability
 
-Ne pas ouvrir de ticket public. Utiliser le signalement privé de GitHub : onglet **Security** de
-ce dépôt, puis **Report a vulnerability**. Le rapport n'est visible que des mainteneurs.
+Do not open a public issue. Use GitHub's private vulnerability reporting: open the **Security**
+tab of this repository, then click **Report a vulnerability**. The report is visible only to
+maintainers.
 
-Indiquer si possible : la version ou l'empreinte de l'image concernée, les réglages utiles
-(sans secret), les étapes pour reproduire et l'effet observé.
+When possible, include: the image version or digest, relevant configuration (without secrets),
+reproduction steps, and the observed effect.
 
-Nous accusons réception sous 5 jours ouvrés et tenons l'auteur du rapport informé jusqu'au
-correctif. Merci de nous laisser le temps de corriger avant toute publication.
+We acknowledge reports within 5 business days and keep the reporter informed until a fix is
+released. Please allow time to fix the issue before public disclosure.
 
-## Versions suivies
+## Supported versions
 
-Les correctifs de sécurité sont publiés sur la branche `main` et dans l'image
-`ghcr.io/gitfacet/gitfacet-server:latest`. Les versions étiquetées plus anciennes ne reçoivent
-pas de correctif : mettre à niveau.
+Security fixes are published on the `main` branch and in `ghcr.io/gitfacet/gitfacet-server:latest`.
+Older tagged versions do not receive backports: please upgrade.
 
-## Ce qui relève de cette politique
+## Scope
 
-- Lecture ou écriture d'un fichier, d'un historique ou d'un message de commit sans en avoir le
-  droit (contournement des fichiers de droits).
-- Contournement de l'identité (jeton accepté à tort, usurpation).
-- Fuite d'un secret de la passerelle (jeton amont, jetons des utilisateurs).
-- Faille de la CLI `gfct` (jeton envoyé à la mauvaise adresse, fichier de jetons lisible par un
-  autre compte).
-- Faille de la chaîne de publication de ce dépôt (image publiée qui ne correspond pas au code).
+- Reading or writing a file, history, or commit message without authorization (bypassing
+  permission files).
+- Identity bypass (improperly accepted token, impersonation).
+- Leaking a gateway secret (upstream token, user tokens).
+- `gfct` CLI vulnerability (token sent to the wrong host, token file readable by another user).
+- Release pipeline vulnerability in this repository (published image does not match source code).
 
-`IDENTITY_PROVIDER=dev` n'authentifie personne, par conception : ce mode sert au développement
-local et ne doit jamais être exposé.
+`IDENTITY_PROVIDER=dev` authenticates nobody by design: this mode is for local development only
+and must never be exposed.
 
-## Vérifier ce que vous installez
+## Verifying what you install
 
-Chaque image publiée porte une attestation de provenance signée, liée à ce dépôt et au commit
-construit. La commande de vérification est dans le `README.md`.
+Every published image carries a signed provenance attestation tied to this repository and the
+built commit. The verification command is in `README.md`.

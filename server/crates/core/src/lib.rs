@@ -1,9 +1,9 @@
-//! Cœur de git-acl (`gitacl-core`) : types et interfaces des modules, mémoire des règles par
-//! dépôt ([`AclStore`]), validation du chemin de dépôt ([`RepoPath`]), entretien des paquets de
-//! josh ([`maintenance::PackMaintenance`]), lancement isolé de `git` ([`gitcmd`]) et valeurs
-//! secrètes ([`secret::Secret`]).
+//! git-acl core (`gitacl-core`): module types and interfaces, per-repository rule cache
+//! ([`AclStore`]), repository path validation ([`RepoPath`]), josh pack maintenance
+//! ([`maintenance::PackMaintenance`]), isolated `git` invocation ([`gitcmd`]), and secret
+//! values ([`secret::Secret`]).
 //!
-//! Ne dépend d'aucun module, ni d'`axum`, ni de `jsonwebtoken` (plan §2.1).
+//! Depends on no module, neither `axum` nor `jsonwebtoken` (plan §2.1).
 
 pub mod acl_store;
 pub mod fsutil;

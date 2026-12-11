@@ -1,12 +1,12 @@
-//! Connexion réelle `gfct auth login` contre le faux fournisseur OIDC du dépôt
-//! (`tests/e2e/oidc/mock-idp.py`) : code d'autorisation + PKCE S256, navigateur remplacé par
-//! `tests/e2e/live/fake-browser.sh`, émetteur en TLS sous une autorité de test.
+//! Real `gfct auth login` against the repository's mock OIDC provider
+//! (`tests/e2e/oidc/mock-idp.py`): authorization code + PKCE S256, browser replaced by
+//! `tests/e2e/live/fake-browser.sh`, TLS issuer signed by a test CA.
 //!
-//! Prouve : réussite avec `SSL_CERT_FILE` contenant l'autorité de test et échec sans
-//! (`rustls-tls-native-roots`) ; dossier 0700 et `hosts.json` 0600 (T-CLI-01) ; première
-//! connexion sans terminal ni `--yes` refusée (D11).
+//! Proves: succeeds when `SSL_CERT_FILE` trusts the test CA and fails without it
+//! (`rustls-tls-native-roots`); directory 0700 and `hosts.json` 0600 (T-CLI-01); first login
+//! without TTY or `--yes` is refused (D11).
 //!
-//! Sauté (avec un message) si `python3`, `openssl` ou `curl` manquent.
+//! Skipped (with a message) if `python3`, `openssl`, or `curl` is missing.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -68,10 +68,10 @@ fn start_idp() -> Idp {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("lancement de mock-idp.py");
+        .expect("spawning mock-idp.py");
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
-        assert!(Instant::now() < deadline, "mock-idp.py pas prêt");
+        assert!(Instant::now() < deadline, "mock-idp.py not ready");
         std::thread::sleep(Duration::from_millis(100));
     }
     let v: serde_json::Value =
@@ -113,28 +113,28 @@ fn login(idp: &Idp, cfg: &Path, user: &str, ssl_cert_file: Option<&str>, yes: bo
         Some(f) => cmd.env("SSL_CERT_FILE", f),
         None => cmd.env_remove("SSL_CERT_FILE"),
     };
-    cmd.output().expect("lancement de gfct")
+    cmd.output().expect("running gfct")
 }
 
 #[test]
 fn pkce_login_against_mock_idp() {
     if !(have("python3") && have("openssl") && have("curl")) {
-        eprintln!("test sauté : python3, openssl ou curl absent");
+        eprintln!("test skipped: python3, openssl, or curl not found");
         return;
     }
     let idp = start_idp();
 
-    // Sans l'autorité de test : TLS refusé, rien d'écrit.
-    let cfg = idp.dir.join("gf-sans-ca");
+    // Without the test CA: TLS rejected, nothing written.
+    let cfg = idp.dir.join("gf-no-ca");
     let out = login(&idp, &cfg, "bob", None, true);
     assert!(
         !out.status.success(),
-        "connexion sans autorité de test acceptée"
+        "login without test CA unexpectedly succeeded"
     );
     assert!(!cfg.join("hosts.json").exists());
 
-    // D11 : première connexion sans terminal ni --yes → refus immédiat.
-    let cfg = idp.dir.join("gf-sans-yes");
+    // D11: first login without TTY or --yes -> refused immediately.
+    let cfg = idp.dir.join("gf-no-yes");
     let out = login(&idp, &cfg, "bob", Some(&idp.ca_cert), false);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
@@ -142,12 +142,12 @@ fn pkce_login_against_mock_idp() {
     assert!(err.contains(&idp.issuer), "{err}");
     assert!(!cfg.join("hosts.json").exists());
 
-    // Avec SSL_CERT_FILE : flux PKCE complet.
+    // With SSL_CERT_FILE: full PKCE flow succeeds.
     let cfg = idp.dir.join("gf-bob");
     let out = login(&idp, &cfg, "bob", Some(&idp.ca_cert), true);
     assert!(
         out.status.success(),
-        "gfct auth login : {}",
+        "gfct auth login: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let hosts: serde_json::Value =
@@ -170,11 +170,11 @@ fn pkce_login_against_mock_idp() {
         assert_eq!((dm, fm), (0o700, 0o600), "T-CLI-01");
     }
 
-    // Passerelle déjà connue : plus de confirmation demandée (sans --yes, sans terminal).
+    // Known gateway: no confirmation required (without --yes, without TTY).
     let out = login(&idp, &cfg, "bob", Some(&idp.ca_cert), false);
     assert!(
         out.status.success(),
-        "reconnexion : {}",
+        "re-login: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 }

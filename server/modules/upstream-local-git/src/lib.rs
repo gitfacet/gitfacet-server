@@ -1,8 +1,8 @@
-//! Module `upstream-local-git` : serveur Git local des bancs.
+//! `upstream-local-git` module: local Git server for test suites.
 //!
-//! Identifiants facultatifs, aucun défaut GitHub : `GITACL_UPSTREAM_USER` et
-//! `GITACL_UPSTREAM_TOKEN`. Rien de posé : aucun en-tête. Un jeton sans utilisateur est refusé
-//! au démarrage (pas d'utilisateur deviné). La valeur n'est jamais écrite au journal.
+//! Optional credentials, no GitHub defaults: `GITACL_UPSTREAM_USER` and `GITACL_UPSTREAM_TOKEN`.
+//! Nothing set: no header. A token without a user is refused at startup (no guessed user).
+//! The value is never logged.
 
 use anyhow::{bail, Result};
 use base64::Engine;
@@ -16,7 +16,7 @@ pub struct LocalGit {
 impl std::fmt::Debug for LocalGit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let state = if self.authorization.is_some() {
-            "<présent>"
+            "<present>"
         } else {
             "<absent>"
         };
@@ -34,8 +34,8 @@ impl LocalGit {
         let authorization = match (var("GITACL_UPSTREAM_USER"), var("GITACL_UPSTREAM_TOKEN")) {
             (None, None) => None,
             (None, Some(_)) => bail!(
-                "configuration invalide : GITACL_UPSTREAM_TOKEN sans GITACL_UPSTREAM_USER \
-                 (UPSTREAM_BACKEND=local-git n'a pas d'utilisateur par défaut)"
+                "invalid configuration: GITACL_UPSTREAM_TOKEN set without GITACL_UPSTREAM_USER \
+                 (UPSTREAM_BACKEND=local-git has no default user)"
             ),
             (Some(user), token) => Some(format!(
                 "Basic {}",
@@ -83,7 +83,7 @@ mod tests {
     async fn optional_credentials_without_github_default() {
         let l = LocalGit::from_lookup(lookup(&[])).unwrap();
         assert_eq!(l.access(&tenant()).await.unwrap().authorization, None);
-        // GITHUB_TOKEN n'est pas lu.
+        // GITHUB_TOKEN is not read.
         let l = LocalGit::from_lookup(lookup(&[("GITHUB_TOKEN", "x")])).unwrap();
         assert_eq!(l.access(&tenant()).await.unwrap().authorization, None);
         assert!(LocalGit::from_lookup(lookup(&[("GITACL_UPSTREAM_TOKEN", "t")])).is_err());

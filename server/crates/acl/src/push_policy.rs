@@ -1,18 +1,18 @@
-//! Contrôle d'un push, pur et sans I/O (spécifications controle-push et
-//! format-permissions). La passerelle fournit les commits reçus (chemins modifiés, modes,
-//! tailles, texte des fichiers de droits), les règles du commit de base H et la liste des
-//! chemins du dépôt amont à H ; ce module rend les motifs de refus, un par chemin.
+//! Pure, I/O-free push validation (push-control and permissions-format specs). The gateway
+//! supplies the received commits (changed paths, modes, sizes, text of permission files),
+//! the rules of base commit H, and the list of upstream paths at H; this module returns
+//! refusal reasons, one per path.
 //!
-//! Règles appliquées :
-//! - tous les rôles sont calculés au commit de base H (jamais sur un état produit par le push) ;
-//! - un chemin qui est, contient ou se trouve sous un chemin caché, ou qui ne diffère d'un chemin
-//!   amont que par la casse ou la forme Unicode, est refusé `non-autorise` ;
-//! - les fichiers de droits modifiés sont validés au format strict du MVP dans l'état produit
-//!   par leur commit (`format`) ;
-//! - les chemins modifiés par un commit doivent avoir les mêmes lecteurs (`lecteurs-differents`),
-//!   contrôle fait seulement si le push n'a aucun motif `non-autorise` ;
-//! - un seul motif par chemin, priorité `non-autorise` > `format` > `fichier-trop-gros` >
-//!   `lecteurs-differents` ; tout ou rien.
+//! Rules applied:
+//! - all roles are evaluated at base commit H (never on a state produced by the push);
+//! - any path that is, contains, or lies beneath a hidden path, or differs from an upstream
+//!   path only by case or Unicode normalization, is refused `unauthorized`;
+//! - modified permission files are validated against the strict MVP format in the state
+//!   produced by their commit (`format`);
+//! - paths modified by a commit must share the same readers (`different-readers`), checked
+//!   only if the push has no `unauthorized` refusal;
+//! - at most one reason per path, priority `unauthorized` > `format` > `file-too-large` >
+//!   `different-readers`; all-or-nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,79 +21,79 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::compile::check as filter_path_ok;
 use crate::model::{Acl, Role, ALL_GROUP};
-use crate::parse::{group_name, permissions_dir};
+use crate::parse::{group_name, permissions_dir, USERS_PATH};
 use crate::resolve::{base_name, parent_dir};
 
-/// Taille maximale d'un fichier de droits, en octets (64 Kio).
+/// Maximum size of a permission file, in bytes (64 KiB).
 pub const MAX_RIGHTS_FILE_BYTES: u64 = 65_536;
-/// Nombre maximal de lignes de refus affichées ; au-delà, `… et N autres`.
+/// Maximum number of refusal lines displayed; beyond this, `… and N more`.
 pub const MAX_REFUSAL_LINES: usize = 20;
-/// Mode Git d'un lien symbolique.
+/// Git file mode for a symlink.
 pub const MODE_SYMLINK: u32 = 0o120000;
-/// Mode Git d'une entrée de sous-module.
+/// Git file mode for a submodule entry.
 pub const MODE_GITLINK: u32 = 0o160000;
 
-/// Code d'un refus de push.
+/// Push refusal code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Code {
-    Branche,
-    AvanceRapide,
-    Fusion,
-    NonAutorise,
+    Branch,
+    FastForward,
+    Merge,
+    Unauthorized,
     Format,
-    LecteursDifferents,
-    FichierTropGros,
-    PushTropGros,
-    Amont,
-    /// Trop de pushs de la même identité en une minute (SEC-15).
-    Debit,
+    DifferentReaders,
+    FileTooLarge,
+    PushTooLarge,
+    Upstream,
+    /// Too many pushes from the same identity in one minute (SEC-15).
+    RateLimit,
 }
 
 impl Code {
     pub fn as_str(self) -> &'static str {
         match self {
-            Code::Branche => "branche",
-            Code::AvanceRapide => "avance-rapide",
-            Code::Fusion => "fusion",
-            Code::NonAutorise => "non-autorise",
+            Code::Branch => "branch",
+            Code::FastForward => "fast-forward",
+            Code::Merge => "merge",
+            Code::Unauthorized => "unauthorized",
             Code::Format => "format",
-            Code::LecteursDifferents => "lecteurs-differents",
-            Code::FichierTropGros => "fichier-trop-gros",
-            Code::PushTropGros => "push-trop-gros",
-            Code::Amont => "amont",
-            Code::Debit => "trop-de-pushs",
+            Code::DifferentReaders => "different-readers",
+            Code::FileTooLarge => "file-too-large",
+            Code::PushTooLarge => "push-too-large",
+            Code::Upstream => "upstream",
+            Code::RateLimit => "rate-limit",
         }
     }
 
-    /// Explication fixe du code (vide pour `format`, dont l'explication dépend du cas).
+    /// Fixed explanation for the code (empty for `format`, whose explanation depends on the case).
     pub fn explanation(self) -> &'static str {
         match self {
-            Code::Branche => "seule la branche main est acceptée au MVP",
-            Code::AvanceRapide => "faites git pull --rebase puis poussez à nouveau",
-            Code::Fusion => "refaites votre travail avec git pull --rebase",
-            Code::NonAutorise => "écriture non autorisée sur ce chemin",
+            Code::Branch => "only the main branch is accepted in the MVP",
+            Code::FastForward => "run git pull --rebase and push again",
+            Code::Merge => "redo your work with git pull --rebase",
+            Code::Unauthorized => "write not allowed on this path",
             Code::Format => "",
-            Code::LecteursDifferents => {
-                "séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant"
+            Code::DifferentReaders => {
+                "split this commit by folder; to move a file, rename it alone (git mv) then edit it in a following commit"
             }
-            Code::FichierTropGros => {
-                "fichier de plus de 100 Mio, refusé par GitHub (Git LFS non pris en charge)"
+            Code::FileTooLarge => {
+                "file larger than 100 MiB, rejected by GitHub (Git LFS not supported)"
             }
-            Code::PushTropGros => "push trop volumineux pour la passerelle : poussez en plusieurs fois",
-            Code::Amont => {
-                "le dépôt amont n'a pas enregistré l'écriture : réessayez, puis prévenez l'administrateur si l'échec persiste"
-            },
-            Code::Debit => "trop de pushs, réessayez dans une minute",
+            Code::PushTooLarge => "push too large for the gateway: push in smaller batches",
+            Code::Upstream => {
+                "the upstream repository did not accept the push: try again, then contact the administrator if the failure persists"
+            }
+            Code::RateLimit => "too many pushes, retry in one minute",
         }
     }
 
-    /// Rang de priorité pour un même chemin (plus petit = plus prioritaire).
+    /// Priority rank for a given path (smaller = higher priority).
     fn rank(self) -> u8 {
         match self {
-            Code::NonAutorise => 0,
+            Code::Unauthorized => 0,
             Code::Format => 1,
-            Code::FichierTropGros => 2,
-            Code::LecteursDifferents => 3,
+            Code::FileTooLarge => 2,
+            Code::DifferentReaders => 3,
             _ => 4,
         }
     }
@@ -105,51 +105,50 @@ impl std::fmt::Display for Code {
     }
 }
 
-/// Explication du code `amont` quand `main` a bougé pendant le push.
-pub const MAIN_MOVED: &str =
-    "main a changé pendant le push : faites git pull --rebase puis poussez à nouveau";
+/// Explanation for code `upstream` when `main` moved during the push.
+pub const MAIN_MOVED: &str = "main changed during the push: run git pull --rebase and push again";
 
-/// Cause d'un échec de l'écriture vers l'amont (#23). Le code envoyé au client reste `amont`.
+/// Cause of an upstream write failure (#23). The code sent to the client remains `upstream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamFailure {
-    /// `main` a bougé : `MAIN_MOVED`.
+    /// `main` moved: `MAIN_MOVED`.
     Conflict,
-    /// Le jeton de service n'a pas le droit d'écrire : `UPSTREAM_DENIED`.
+    /// The service token lacks write permission: `UPSTREAM_DENIED`.
     Denied,
-    /// Une règle de l'amont (branche protégée, contrôle obligatoire) : `UPSTREAM_REJECTED`.
+    /// An upstream rule (protected branch, required check): `UPSTREAM_REJECTED`.
     Rejected,
-    /// Autre : explication par défaut de `Code::Amont`.
+    /// Other: default explanation of `Code::Upstream`.
     Unknown,
 }
 
 impl UpstreamFailure {
-    /// Explication envoyée au client.
+    /// Explanation sent to the client.
     pub fn explanation(self) -> &'static str {
         match self {
             UpstreamFailure::Conflict => MAIN_MOVED,
             UpstreamFailure::Denied => UPSTREAM_DENIED,
             UpstreamFailure::Rejected => UPSTREAM_REJECTED,
-            UpstreamFailure::Unknown => Code::Amont.explanation(),
+            UpstreamFailure::Unknown => Code::Upstream.explanation(),
         }
     }
 
-    /// Mot du journal (`cause=…`).
+    /// Log keyword (`cause=…`).
     pub fn cause(self) -> &'static str {
         match self {
-            UpstreamFailure::Conflict => "conflit",
-            UpstreamFailure::Denied => "droits",
-            UpstreamFailure::Rejected => "rejet",
-            UpstreamFailure::Unknown => "inconnu",
+            UpstreamFailure::Conflict => "conflict",
+            UpstreamFailure::Denied => "permissions",
+            UpstreamFailure::Rejected => "rejected",
+            UpstreamFailure::Unknown => "unknown",
         }
     }
 }
 
-/// Explication du code `amont` quand le jeton de service ne peut pas écrire.
+/// Explanation for code `upstream` when the service token cannot write.
 pub const UPSTREAM_DENIED: &str =
-    "la passerelle n'a pas le droit d'écrire dans le dépôt amont : prévenez l'administrateur, réessayer n'y changera rien";
-/// Explication du code `amont` quand une règle de l'amont a rejeté le push.
+    "the gateway does not have permission to write to the upstream repository: contact the administrator, retrying will not help";
+/// Explanation for code `upstream` when an upstream rule rejected the push.
 pub const UPSTREAM_REJECTED: &str =
-    "le dépôt amont a rejeté ce push par une de ses règles (branche protégée, contrôle obligatoire) : prévenez l'administrateur";
+    "the upstream repository rejected this push due to one of its rules (protected branch, required status check): contact the administrator";
 
 const DENIED_MARKERS: &[&str] = &[
     "write access to repository not granted",
@@ -177,8 +176,8 @@ const REJECTED_MARKERS: &[&str] = &[
     "push declined",
 ];
 
-/// Classement d'un échec du `git push` vers josh (blueprint §2.8), règles dans l'ordre.
-/// `stderr` : sortie d'erreur du push ; `head_moved` : la tête a changé pendant le push.
+/// Classifies a `git push` failure to josh (blueprint §2.8), rules checked in order.
+/// `stderr`: push error output; `head_moved`: whether the tip changed during the push.
 pub fn classify_upstream_failure(stderr: &str, head_moved: bool) -> UpstreamFailure {
     if head_moved {
         return UpstreamFailure::Conflict;
@@ -196,7 +195,7 @@ pub fn classify_upstream_failure(stderr: &str, head_moved: bool) -> UpstreamFail
     }
 }
 
-/// `permission to … denied` sur une même ligne (message de GitHub : `Permission to o/r.git
+/// `permission to … denied` on the same line (GitHub message: `Permission to o/r.git
 /// denied to x.`).
 fn permission_to_denied(lower: &str) -> bool {
     lower.lines().any(|l| {
@@ -205,17 +204,17 @@ fn permission_to_denied(lower: &str) -> bool {
     })
 }
 
-/// Un motif de refus.
+/// A refusal reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// Chemin poussé, ou nom de la référence pour `branche` et `push-trop-gros`.
+    /// Pushed path, or ref name for `branch` and `push-too-large`.
     pub path: String,
     pub code: Code,
     pub explanation: String,
 }
 
 impl Refusal {
-    /// Refus avec l'explication fixe du code.
+    /// Refusal with the code's fixed explanation.
     pub fn new(path: impl Into<String>, code: Code) -> Refusal {
         Refusal {
             path: path.into(),
@@ -232,16 +231,16 @@ impl Refusal {
         }
     }
 
-    /// Ligne envoyée au client (git y ajoute `remote: `).
+    /// Line sent to the client (git prepends `remote: `).
     pub fn line(&self) -> String {
         format!(
-            "git-acl: refusé : {} : {} : {}",
+            "git-acl: denied: {}: {}: {}",
             self.path, self.code, self.explanation
         )
     }
 }
 
-/// Lignes de refus : au plus [`MAX_REFUSAL_LINES`], puis `… et N autres`.
+/// Refusal lines: at most [`MAX_REFUSAL_LINES`], then `… and N more`.
 pub fn render_refusals(refusals: &[Refusal]) -> Vec<String> {
     let mut lines: Vec<String> = refusals
         .iter()
@@ -250,28 +249,28 @@ pub fn render_refusals(refusals: &[Refusal]) -> Vec<String> {
         .collect();
     if refusals.len() > MAX_REFUSAL_LINES {
         lines.push(format!(
-            "git-acl: … et {} autres",
+            "git-acl: … and {} more",
             refusals.len() - MAX_REFUSAL_LINES
         ));
     }
     lines
 }
 
-/// Version d'un chemin dans un arbre.
+/// Version of a path in a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// Mode Git (`0o100644`, `0o100755`, `0o120000`, `0o160000`).
+    /// Git mode (`0o100644`, `0o100755`, `0o120000`, `0o160000`).
     pub mode: u32,
-    /// Identifiant de l'objet.
+    /// Object ID.
     pub oid: String,
-    /// Taille en octets.
+    /// Size in bytes.
     pub size: u64,
-    /// Texte du fichier, fourni pour les fichiers de droits ([`needs_text`]) d'au plus
-    /// [`MAX_RIGHTS_FILE_BYTES`] octets encodés en UTF-8 ; `None` sinon.
+    /// File text, provided for permission files ([`needs_text`]) of at most
+    /// [`MAX_RIGHTS_FILE_BYTES`] valid UTF-8 bytes; `None` otherwise.
     pub text: Option<String>,
 }
 
-/// Un chemin ajouté (`old` absent), modifié ou supprimé (`new` absent) par un commit.
+/// A path added (`old` absent), modified, or deleted (`new` absent) by a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
@@ -279,40 +278,39 @@ pub struct Change {
     pub new: Option<Entry>,
 }
 
-/// Un nouveau commit du push, dans l'ordre (le plus ancien d'abord), avec ses changements par
-/// rapport à son parent.
+/// A new commit in the push, oldest first, with its changes relative to its parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PushCommit {
     pub id: String,
     pub changes: Vec<Change>,
 }
 
-/// Ce que la passerelle sait du commit de base H.
+/// What the gateway knows about base commit H.
 pub struct PushContext<'a> {
-    /// Identité qui pousse.
+    /// Identity performing the push.
     pub user: &'a str,
-    /// Règles de H (lecture compatible).
+    /// Rules at H (backwards-compatible read).
     pub base: &'a Acl,
-    /// Fichiers de droits de H : chemin → texte.
+    /// Permission files at H: path → text.
     pub base_rights: &'a BTreeMap<String, String>,
-    /// Tous les chemins de fichiers du dépôt amont à H.
+    /// All file paths in the upstream repository at H.
     pub upstream_paths: &'a [String],
-    /// Taille maximale d'un fichier poussé, en octets.
+    /// Maximum size of a pushed file, in bytes.
     pub max_file_bytes: u64,
 }
 
-/// Vrai si la passerelle doit fournir le texte de ce chemin ([`Entry::text`]) : fichiers de
-/// droits et tout fichier sous `.org/`.
+/// True if the gateway must provide this path's text ([`Entry::text`]): permission files
+/// and every file under `.org/`.
 pub fn needs_text(path: &str) -> bool {
     path.starts_with(".org/") || base_name(path) == ".permissions"
 }
 
-/// Fichier de droits au sens du MVP (format-permissions, « Fichiers de droits reconnus »).
+/// Recognized permission file in the MVP ("Recognized permission files").
 fn rights_kind(path: &str) -> Option<RightsKind> {
     if let Some(rest) = path.strip_prefix(".org/") {
         return match rest {
-            "admins.yaml" => Some(RightsKind::Admins),
             "agents.yaml" => Some(RightsKind::Agents),
+            "users.yaml" => Some(RightsKind::Users),
             _ => {
                 let name = rest.strip_prefix("groups/")?;
                 if name.contains('/') {
@@ -333,18 +331,18 @@ fn rights_kind(path: &str) -> Option<RightsKind> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RightsKind {
-    Admins,
     Agents,
+    Users,
     Group(String),
     Permissions,
 }
 
-/// Clé de comparaison : casse et forme Unicode ignorées.
+/// Comparison key: ignores case and Unicode normalization form.
 fn fold(s: &str) -> String {
     s.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
 
-/// Le chemin et chacun de ses dossiers parents : `a`, `a/b`, `a/b/c`.
+/// The path and each of its parent folders: `a`, `a/b`, `a/b/c`.
 fn prefixes(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/')
         .map(move |(i, _)| &path[..i])
@@ -355,8 +353,8 @@ fn is_permissions_variant(name: &str) -> bool {
     name != ".permissions" && fold(name) == ".permissions"
 }
 
-/// Lecteurs d'un chemin (capacité `resolution-droits`) : tout humain authentifié (`@all`), ou un
-/// ensemble d'identifiants. Les agents sont hors périmètre de ce lot.
+/// Readers of a path (`resolution-droits` capability): every authenticated human (`@all`),
+/// or a set of identifiers. Agents are out of scope for this lot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Readers {
     All,
@@ -374,7 +372,7 @@ impl Readers {
     }
 }
 
-/// Toutes les identités nommées par des règles : super-admins, membres de groupes, principaux.
+/// All identities named by rules: super-admins, group members, principals.
 fn universe(acl: &Acl) -> BTreeSet<String> {
     let mut u: BTreeSet<String> = acl.admins.iter().cloned().collect();
     for m in acl.groups.values() {
@@ -389,10 +387,10 @@ fn universe(acl: &Acl) -> BTreeSet<String> {
     u
 }
 
-/// Lecteurs de `path` dans `acl`. Une identité que les règles ne nomment pas a les droits de
-/// `@all` seul : si elle lit le chemin, tout le monde le lit.
+/// Readers of `path` in `acl`. An identity not named by the rules only has `@all` rights:
+/// if it can read the path, everyone can read it.
 pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
-    // Identifiant vide : jamais valide, donc membre d'aucun groupe et cité nulle part.
+    // Empty identifier: never valid, so member of no group and never named.
     if acl.file_role("", path).is_some() {
         return Readers::All;
     }
@@ -405,14 +403,14 @@ pub fn readers(acl: &Acl, universe: &BTreeSet<String>, path: &str) -> Readers {
     )
 }
 
-/// `readers(dest) ⊆ readers(src)` dans `acl`.
+/// `readers(dest) ⊆ readers(src)` in `acl`.
 pub fn readers_subset(acl: &Acl, dest: &str, src: &str) -> bool {
     let u = universe(acl);
     readers(acl, &u, dest).subset_of(&readers(acl, &u, src))
 }
 
-/// Renommages exacts d'un commit : (ancien, nouveau), appariés par nom identique d'abord, puis
-/// dans l'ordre des noms (design.md section 7). `None` si le commit contient autre chose.
+/// Exact renames in a commit: `(old, new)`, paired by identical basename first, then in path
+/// order (design section 7). `None` if the commit contains anything else.
 pub fn exact_renames(changes: &[Change]) -> Option<Vec<(String, String)>> {
     let mut dels: Vec<&Change> = Vec::new();
     let mut adds: Vec<&Change> = Vec::new();
@@ -434,7 +432,7 @@ pub fn exact_renames(changes: &[Change]) -> Option<Vec<(String, String)>> {
     };
     let mut used = vec![false; adds.len()];
     let mut pairs: Vec<Option<usize>> = vec![None; dels.len()];
-    // Même contenu et même nom de fichier d'abord.
+    // Same content and same filename first.
     for (i, d) in dels.iter().enumerate() {
         if let Some(j) = (0..adds.len()).find(|&j| {
             !used[j]
@@ -445,7 +443,7 @@ pub fn exact_renames(changes: &[Change]) -> Option<Vec<(String, String)>> {
             pairs[i] = Some(j);
         }
     }
-    // Puis même contenu, dans l'ordre des noms.
+    // Then same content, in path order.
     for (i, d) in dels.iter().enumerate() {
         if pairs[i].is_some() {
             continue;
@@ -462,7 +460,7 @@ pub fn exact_renames(changes: &[Change]) -> Option<Vec<(String, String)>> {
     )
 }
 
-/// Motifs par chemin, un seul par chemin selon la priorité.
+/// Refusals by path, at most one per path according to priority.
 #[derive(Default)]
 struct Reasons(BTreeMap<String, Refusal>);
 
@@ -475,18 +473,18 @@ impl Reasons {
             }
         }
     }
-    fn has_non_autorise(&self) -> bool {
-        self.0.values().any(|r| r.code == Code::NonAutorise)
+    fn has_unauthorized(&self) -> bool {
+        self.0.values().any(|r| r.code == Code::Unauthorized)
     }
 }
 
-/// Contrôle complet d'un push. Vide : accepté.
+/// Full push validation. Empty: accepted.
 pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal> {
     let user = ctx.user;
     let acl = ctx.base;
     let mut reasons = Reasons::default();
 
-    // Chemins amont à H : fichiers, dossiers, chemins cachés, clés de casse.
+    // Upstream paths at H: files, folders, hidden paths, folded keys.
     let upstream_files: BTreeSet<&str> = ctx.upstream_paths.iter().map(String::as_str).collect();
     let mut all_dirs: BTreeSet<&str> = BTreeSet::new();
     let mut visible_dirs: BTreeSet<&str> = BTreeSet::new();
@@ -515,10 +513,10 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             .get(&fold(p))
             .is_some_and(|s| s.iter().any(|u| *u != p))
     };
-    // Le chemin ou l'un de ses parents est caché, ou un chemin caché est sous lui.
+    // The path or one of its parents is hidden, or a hidden path lies beneath it.
     let touches_hidden = |p: &str| {
         let lo = format!("{p}/");
-        let hi = format!("{p}0"); // '0' suit '/' dans l'ordre des octets
+        let hi = format!("{p}0"); // '0' follows '/' in byte order
         prefixes(p).any(|q| hidden.contains(q))
             || hidden
                 .range::<str, _>((
@@ -529,7 +527,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 .is_some()
     };
 
-    // Chemins poussés présents après leur commit : noms ambigus entre eux.
+    // Pushed paths present after their commit: mutually ambiguous names.
     let mut pushed_prefixes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for c in commits.iter().flat_map(|c| &c.changes) {
         if c.new.is_some() {
@@ -539,13 +537,13 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
         }
     }
 
-    // 1. Contrôles par chemin, au commit de base H.
+    // 1. Per-path checks at base commit H.
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     for c in commits.iter().flat_map(|c| &c.changes) {
         let p = c.path.as_str();
         let name = base_name(p);
         let variant = is_permissions_variant(name);
-        // Droit d'écrire, rôles de H.
+        // Write permission, evaluated at H.
         let allowed = if p.starts_with(".org/") {
             acl.is_admin(user)
         } else if name == ".permissions" || variant {
@@ -560,19 +558,19 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 .filter(|q| !(variant && *q == p))
                 .any(differs_from_upstream);
         if !allowed || collides {
-            reasons.add(Refusal::new(p, Code::NonAutorise));
+            reasons.add(Refusal::new(p, Code::Unauthorized));
             continue;
         }
         if variant {
             reasons.add(Refusal::with(
                 p,
                 Code::Format,
-                "nom réservé, seul .permissions (en minuscules) est accepté",
+                "reserved name, only lowercase .permissions is accepted",
             ));
         }
         if let Some(new) = &c.new {
             if p.chars().any(char::is_control) {
-                // Le nom est réécrit dans la ligne de refus : jamais de saut de ligne renvoyé.
+                // Path is echoed in the refusal line: never return newlines or control chars.
                 let shown: String = p
                     .chars()
                     .map(|ch| if ch.is_control() { '?' } else { ch })
@@ -580,41 +578,37 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 reasons.add(Refusal::with(
                     &shown,
                     Code::Format,
-                    "caractère de contrôle dans le nom",
+                    "control character in path",
                 ));
             }
             if new.mode == MODE_SYMLINK || new.mode == MODE_GITLINK || name == ".gitmodules" {
                 reasons.add(Refusal::with(
                     p,
                     Code::Format,
-                    "liens symboliques et sous-modules refusés",
+                    "symlinks and submodules are not allowed",
                 ));
             }
             if p.starts_with(".org/") && rights_kind(p).is_none() {
-                reasons.add(Refusal::with(
-                    p,
-                    Code::Format,
-                    "fichier non autorisé dans .org/",
-                ));
+                reasons.add(Refusal::with(p, Code::Format, "file not allowed in .org/"));
             }
             if prefixes(p).any(|q| pushed_prefixes.get(&fold(q)).is_some_and(|s| s.len() > 1)) {
                 reasons.add(Refusal::with(
                     p,
                     Code::Format,
-                    "nom ambigu : deux chemins du push ne diffèrent que par la casse ou la forme Unicode",
+                    "ambiguous name: two pushed paths differ only by case or Unicode normalization",
                 ));
             }
             if new.size > ctx.max_file_bytes {
-                reasons.add(Refusal::new(p, Code::FichierTropGros));
+                reasons.add(Refusal::new(p, Code::FileTooLarge));
             }
         }
         seen.insert(p);
     }
 
-    // 1 bis. Noms que le filtre josh ne sait pas écrire (SEC-14) : un `.permissions` dans un
-    // dossier hors liste blanche, ou le déplacement d'un tel fichier vers un dossier aux
-    // lecteurs différents, rendraient le filtre de certaines identités non compilable.
-    const UNSUPPORTED: &str = "nom de dossier non pris en charge";
+    // 1b. Names that cannot be represented in a josh filter (SEC-14): a `.permissions` in a
+    // folder outside the allowlist, or moving such a file to a folder with different readers,
+    // would make some identities' filters uncompilable.
+    const UNSUPPORTED: &str = "unsupported folder name";
     for c in commits.iter().flat_map(|c| &c.changes) {
         let p = c.path.as_str();
         if c.new.is_some()
@@ -637,7 +631,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
         }
     }
 
-    // 2. Fichiers de droits, validés dans l'état produit par chaque commit.
+    // 2. Permission files, validated in the state produced by each commit.
     let mut rights: BTreeMap<String, RightsText> = ctx
         .base_rights
         .iter()
@@ -670,7 +664,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 reasons.add(Refusal::with(&c.path, Code::Format, msg));
             }
         }
-        // Règles de cet état, lecture compatible, pour les lecteurs.
+        // Rules of this state (backwards-compatible read) for computing readers.
         let texts: Vec<(&str, &str)> = rights
             .iter()
             .filter_map(|(p, t)| match t {
@@ -680,14 +674,24 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
             .collect();
         let valid = rights.values().all(|t| matches!(t, RightsText::Text(_)));
         states.push(if valid {
-            Acl::from_files(texts).ok()
+            match Acl::from_files(texts) {
+                Ok(acl) => Some(acl),
+                Err(e) => {
+                    // The directory links files together (every cited name must be declared):
+                    // its errors are refusals, otherwise the pushed tip would make the repo unavailable.
+                    for msg in e.0.iter().filter(|m| m.contains(USERS_PATH)) {
+                        reasons.add(Refusal::with(USERS_PATH, Code::Format, msg.clone()));
+                    }
+                    None
+                }
+            }
         } else {
             None
         });
     }
 
-    // 3. Mêmes lecteurs par commit, seulement sans aucun refus non-autorise.
-    if !reasons.has_non_autorise() {
+    // 3. Same readers per commit, only when there are no unauthorized refusals.
+    if !reasons.has_unauthorized() {
         for (commit, state) in commits.iter().zip(&states) {
             let Some(state) = state else { continue };
             if commit.changes.is_empty() {
@@ -715,7 +719,7 @@ pub fn check_push(ctx: &PushContext<'_>, commits: &[PushCommit]) -> Vec<Refusal>
                 .min()
                 .unwrap_or_default();
             if !reasons.0.contains_key(p) {
-                reasons.add(Refusal::new(p, Code::LecteursDifferents));
+                reasons.add(Refusal::new(p, Code::DifferentReaders));
             }
         }
     }
@@ -730,8 +734,8 @@ enum RightsText {
     NotUtf8,
 }
 
-/// Validation d'un fichier de droits créé, modifié ou supprimé, dans l'état `rights` produit
-/// par son commit.
+/// Validates a created, modified, or deleted permission file in the `rights` state produced
+/// by its commit.
 fn validate_change(
     path: &str,
     present: bool,
@@ -740,7 +744,7 @@ fn validate_change(
     let kind = rights_kind(path);
     if !present {
         return match kind {
-            Some(RightsKind::Admins) => Err(".org/admins.yaml est obligatoire".into()),
+            Some(RightsKind::Users) => Err(format!("{USERS_PATH} is required")),
             Some(RightsKind::Group(name)) => {
                 let needle = format!("@{name}");
                 for (p, t) in rights {
@@ -749,7 +753,7 @@ fn validate_change(
                     }
                     if let RightsText::Text(t) = t {
                         if grants_mention(t, &needle) {
-                            return Err(format!("groupe « {name} » encore utilisé par {p}"));
+                            return Err(format!("group \"{name}\" is still used by {p}"));
                         }
                     }
                 }
@@ -759,21 +763,21 @@ fn validate_change(
         };
     }
     let Some(kind) = kind else {
-        // Fichier sous .org/ non reconnu : déjà refusé au contrôle par chemin.
+        // Unrecognized file under .org/: already refused during per-path validation.
         return Ok(());
     };
     if path.starts_with(".org/") && base_name(path) == ".permissions" {
-        return Err("fichier non autorisé dans .org/".into());
+        return Err("file not allowed in .org/".into());
     }
     let text = match rights.get(path) {
         Some(RightsText::Text(t)) => t,
         Some(RightsText::TooBig(n)) => {
             return Err(format!(
-                "fichier de droits de {n} octets, limite {MAX_RIGHTS_FILE_BYTES} octets"
+                "permission file is {n} bytes, limit {MAX_RIGHTS_FILE_BYTES} bytes"
             ))
         }
         Some(RightsText::NotUtf8) | None => {
-            return Err("fichier de droits illisible : encodage UTF-8 attendu".into())
+            return Err("unreadable permission file: UTF-8 encoding expected".into())
         }
     };
     let groups: BTreeSet<String> = rights
@@ -785,13 +789,15 @@ fn validate_change(
     let map = yaml_map(text)?;
     match kind {
         RightsKind::Permissions => validate_permissions(&map, &groups),
-        RightsKind::Admins => validate_admins(&map),
         RightsKind::Group(name) => validate_group(&name, &map),
         RightsKind::Agents => validate_agents(&map),
+        // Names, subjects and emails are checked with the whole state (declared names) by
+        // `Acl::from_files`; here the shape and the super-admins.
+        RightsKind::Users => validate_users(&map),
     }
 }
 
-/// Vrai si un `.permissions` cite le principal `needle` dans `grants` (lecture tolérante).
+/// True if a `.permissions` file mentions principal `needle` in `grants` (tolerant read).
 fn grants_mention(text: &str, needle: &str) -> bool {
     let Ok(Value::Mapping(m)) = serde_yaml::from_str::<Value>(text) else {
         return false;
@@ -814,31 +820,31 @@ fn grants_mention(text: &str, needle: &str) -> bool {
 
 type Map = Vec<(String, Value)>;
 
-/// Document YAML unique dont la racine est un dictionnaire à clés textuelles, sans ancre, alias,
-/// étiquette ni clé en double.
+/// Single YAML document whose root is a string-keyed mapping, without anchors, aliases,
+/// tags, or duplicate keys.
 fn yaml_map(text: &str) -> Result<Map, String> {
     if has_anchor_or_alias(text) {
-        return Err("ancres, alias et étiquettes YAML refusés".into());
+        return Err("YAML anchors, aliases, and tags are not allowed".into());
     }
-    let v: Value = serde_yaml::from_str(text).map_err(|e| format!("YAML invalide : {e}"))?;
+    let v: Value = serde_yaml::from_str(text).map_err(|e| format!("invalid YAML: {e}"))?;
     let Value::Mapping(m) = v else {
-        return Err("le fichier doit être un dictionnaire YAML (clés et valeurs)".into());
+        return Err("file must be a YAML mapping (keys and values)".into());
     };
     let mut out = Vec::with_capacity(m.len());
     for (k, v) in m {
         let Value::String(k) = k else {
-            return Err("clé non textuelle".into());
+            return Err("non-string key".into());
         };
         if matches!(v, Value::Tagged(_)) {
-            return Err("ancres, alias et étiquettes YAML refusés".into());
+            return Err("YAML anchors, aliases, and tags are not allowed".into());
         }
         out.push((k, v));
     }
     Ok(out)
 }
 
-/// Repère grossier des ancres (`&x`), alias (`*x`) et étiquettes (`!x`) en position de valeur,
-/// hors commentaires et chaînes entre guillemets.
+/// Coarse detector for YAML anchors (`&x`), aliases (`*x`), and tags (`!x`) in value position,
+/// outside comments and quoted strings.
 fn has_anchor_or_alias(text: &str) -> bool {
     for line in text.lines() {
         let mut in_single = false;
@@ -862,7 +868,7 @@ fn has_anchor_or_alias(text: &str) -> bool {
     false
 }
 
-/// Identifiant : `^[a-z0-9][a-z0-9._-]*$`.
+/// Identifier: `^[a-z0-9][a-z0-9._-]*$`.
 fn is_person_id(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -870,7 +876,7 @@ fn is_person_id(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
-/// Nom de groupe : `^[a-z0-9][a-z0-9-]*$`.
+/// Group name: `^[a-z0-9][a-z0-9-]*$`.
 fn is_group_name(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -880,16 +886,16 @@ fn is_group_name(s: &str) -> bool {
 fn unsupported(key: &str) -> Option<&'static str> {
     match key {
         "files" => Some(
-            "clé « files » non prise en charge au MVP, placez le fichier dans un sous-dossier avec inherit: false",
+            "key \"files\" is not supported in the MVP; place the file in a subfolder with inherit: false",
         ),
         "push_mode" => {
-            Some("clé « push_mode » non prise en charge au MVP (tout push va directement sur main)")
+            Some("key \"push_mode\" is not supported in the MVP (all pushes go directly to main)")
         }
         "history_on_grant" => Some(
-            "clé « history_on_grant » non prise en charge au MVP (rien d'antérieur à l'octroi n'est montré)",
+            "key \"history_on_grant\" is not supported in the MVP (nothing prior to the grant is shown)",
         ),
         "owners" => Some(
-            "clé « owners » non prise en charge au MVP (seuls les super-admins modifient .org/)",
+            "key \"owners\" is not supported in the MVP (only super-admins modify .org/)",
         ),
         _ => None,
     }
@@ -902,7 +908,7 @@ fn check_keys(map: &Map, allowed: &[&str]) -> Result<(), String> {
         }
         return Err(match unsupported(k) {
             Some(m) => m.to_string(),
-            None => format!("clé inconnue « {k} »"),
+            None => format!("unknown key \"{k}\""),
         });
     }
     Ok(())
@@ -915,7 +921,7 @@ fn get<'a>(map: &'a Map, key: &str) -> Option<&'a Value> {
 fn check_version(map: &Map, expected: u64) -> Result<(), String> {
     match get(map, "version") {
         Some(Value::Number(n)) if n.as_u64() == Some(expected) => Ok(()),
-        _ => Err(format!("version doit valoir {expected}")),
+        _ => Err(format!("version must be {expected}")),
     }
 }
 
@@ -924,47 +930,40 @@ fn validate_permissions(map: &Map, groups: &BTreeSet<String>) -> Result<(), Stri
     check_version(map, 2)?;
     match get(map, "inherit") {
         None | Some(Value::Bool(_)) => {}
-        Some(_) => return Err("inherit doit être true ou false".into()),
+        Some(_) => return Err("inherit must be true or false".into()),
     }
     let grants = match get(map, "grants") {
         None => return Ok(()),
         Some(Value::Mapping(g)) => g,
-        Some(_) => {
-            return Err(
-                "grants doit être un dictionnaire (écrire grants: {} pour n'en donner aucun)"
-                    .into(),
-            )
-        }
+        Some(_) => return Err("grants must be a mapping (write grants: {} to grant none)".into()),
     };
     let mut seen = BTreeSet::new();
     for (k, v) in grants {
         let Some(k) = k.as_str() else {
-            return Err("principal invalide (texte attendu)".into());
+            return Err("invalid principal (string expected)".into());
         };
         if !seen.insert(k) {
-            return Err(format!("clé en double « {k} »"));
+            return Err(format!("duplicate key \"{k}\""));
         }
         match k.strip_prefix('@') {
             Some(ALL_GROUP) => {}
             Some(g) => {
                 if !groups.contains(g) {
-                    return Err(format!("groupe inconnu « {g} »"));
+                    return Err(format!("unknown group \"{g}\""));
                 }
             }
             None => {
                 if !is_person_id(k) {
-                    return Err(format!(
-                        "principal invalide « {k} » (minuscules uniquement)"
-                    ));
+                    return Err(format!("invalid principal \"{k}\" (lowercase only)"));
                 }
             }
         }
         match v.as_str() {
             Some("read" | "write" | "admin") => {}
-            Some(r) => return Err(format!("rôle inconnu « {r} » (read, write ou admin)")),
+            Some(r) => return Err(format!("unknown role \"{r}\" (read, write, or admin)")),
             None => {
                 return Err(format!(
-                    "rôle inconnu « {} » (read, write ou admin)",
+                    "unknown role \"{}\" (read, write, or admin)",
                     yaml_scalar(v)
                 ))
             }
@@ -981,52 +980,54 @@ fn yaml_scalar(v: &Value) -> String {
 
 fn id_list(map: &Map, key: &str, required: bool) -> Result<Vec<String>, String> {
     match get(map, key) {
-        None if required => Err(format!("{key} doit contenir au moins un identifiant")),
+        None if required => Err(format!("{key} must contain at least one identifier")),
         None => Ok(vec![]),
         Some(Value::Sequence(s)) => {
             let mut out = Vec::with_capacity(s.len());
             for v in s {
                 match v.as_str() {
                     Some(id) => out.push(id.to_string()),
-                    None => return Err(format!("{key} doit être une liste d'identifiants")),
+                    None => return Err(format!("{key} must be a list of identifiers")),
                 }
             }
             Ok(out)
         }
-        Some(_) => Err(format!("{key} doit être une liste d'identifiants")),
+        Some(_) => Err(format!("{key} must be a list of identifiers")),
     }
 }
 
-fn validate_admins(map: &Map) -> Result<(), String> {
-    check_keys(map, &["version", "admins"])?;
-    check_version(map, 1)?;
-    let admins = id_list(map, "admins", true)?;
-    if admins.is_empty() {
-        return Err("admins doit contenir au moins un identifiant".into());
+fn validate_users(map: &Map) -> Result<(), String> {
+    check_keys(map, &["version", "users"])?;
+    check_version(map, u64::from(crate::parse::USERS_VERSION))?;
+    let users = match get(map, "users") {
+        Some(Value::Mapping(u)) => u,
+        _ => return Err("users must be a map of name → entry".into()),
+    };
+    let mut admins = 0;
+    for (name, entry) in users {
+        let name = name.as_str().unwrap_or_default();
+        let Value::Mapping(entry) = entry else {
+            return Err(format!("entry \"{name}\" must be a map"));
+        };
+        // Unknown keys, names, subjects and emails: refused by `Acl::from_files`.
+        match entry.get("admin") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => admins += 1,
+            Some(_) => return Err(format!("\"{name}\": admin must be true or false")),
+        }
     }
-    let mut seen = BTreeSet::new();
-    for a in &admins {
-        if a.starts_with("agent-") {
-            return Err("un agent ne peut pas être super-admin".into());
-        }
-        if !is_person_id(a) {
-            return Err(format!(
-                "principal invalide « {a} » (minuscules uniquement)"
-            ));
-        }
-        if !seen.insert(a) {
-            return Err(format!("identifiant en double « {a} »"));
-        }
+    if admins == 0 {
+        return Err("users must contain at least one entry with admin: true".into());
     }
     Ok(())
 }
 
 fn validate_group(name: &str, map: &Map) -> Result<(), String> {
     if name == ALL_GROUP {
-        return Err("le groupe « all » est intégré, supprimez .org/groups/all.yaml".into());
+        return Err("group \"all\" is built-in, remove .org/groups/all.yaml".into());
     }
     if !is_group_name(name) {
-        return Err("nom de groupe invalide".into());
+        return Err("invalid group name".into());
     }
     check_keys(map, &["version", "members"])?;
     check_version(map, 1)?;
@@ -1034,21 +1035,19 @@ fn validate_group(name: &str, map: &Map) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for m in &members {
         if m.starts_with('@') {
-            return Err(format!("groupe imbriqué interdit « {m} »"));
+            return Err(format!("nested group not allowed \"{m}\""));
         }
         if m.starts_with("agent-") {
             return Err(
-                "un agent ne peut pas être membre d'un groupe (ses droits se donnent par son identifiant)"
+                "an agent cannot be a group member (grant permissions directly to its identifier)"
                     .into(),
             );
         }
         if !is_person_id(m) {
-            return Err(format!(
-                "principal invalide « {m} » (minuscules uniquement)"
-            ));
+            return Err(format!("invalid principal \"{m}\" (lowercase only)"));
         }
         if !seen.insert(m) {
-            return Err(format!("identifiant en double « {m} »"));
+            return Err(format!("duplicate identifier \"{m}\""));
         }
     }
     Ok(())
@@ -1060,23 +1059,23 @@ fn validate_agents(map: &Map) -> Result<(), String> {
     let agents = match get(map, "agents") {
         None => return Ok(()),
         Some(Value::Mapping(a)) => a,
-        Some(_) => return Err("agents doit être un dictionnaire email → identifiant".into()),
+        Some(_) => return Err("agents must be an email → identifier mapping".into()),
     };
     let mut ids = BTreeSet::new();
     for (email, id) in agents {
         let email = email.as_str().unwrap_or_default();
         if email != email.to_lowercase() || email.matches('@').count() != 1 {
-            return Err(format!("email d'agent invalide « {email} »"));
+            return Err(format!("invalid agent email \"{email}\""));
         }
         let id = id.as_str().unwrap_or_default();
         let ok = id.strip_prefix("agent-").is_some_and(is_person_id);
         if !ok {
             return Err(format!(
-                "identifiant d'agent invalide « {id} » (préfixe agent- suivi d'un identifiant)"
+                "invalid agent identifier \"{id}\" (prefix agent- followed by an identifier)"
             ));
         }
         if !ids.insert(id) {
-            return Err(format!("identifiant en double « {id} »"));
+            return Err(format!("duplicate identifier \"{id}\""));
         }
     }
     Ok(())
@@ -1086,9 +1085,29 @@ fn validate_agents(map: &Map) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const ADMINS: &str = "version: 1\nadmins:\n  - antoine\n  - etienne\n";
+    /// Directory of the fixture: antoine and etienne are super-admins.
+    fn users_yaml(names: &[&str]) -> String {
+        let mut out = String::from("version: 2\nusers:\n");
+        for (i, n) in names.iter().enumerate() {
+            out.push_str(&format!("  {n}:\n    sub: user_{i}\n"));
+            if matches!(*n, "antoine" | "etienne") {
+                out.push_str("    admin: true\n");
+            }
+        }
+        out
+    }
+    const NAMES: &[&str] = &[
+        "alice",
+        "antoine",
+        "bob",
+        "carole",
+        "claire",
+        "etienne",
+        "julien",
+        "prestataire",
+    ];
 
-    /// Jeu de référence de tests/e2e/SCENARIOS.md (règles seules).
+    /// Reference fixture from tests/e2e/SCENARIOS.md (rules only).
     fn rights() -> BTreeMap<String, String> {
         let perms = |grants: &str, inherit: bool| {
             format!(
@@ -1097,7 +1116,7 @@ mod tests {
             )
         };
         [
-            (".org/admins.yaml", ADMINS.to_string()),
+            (".org/users.yaml", users_yaml(NAMES)),
             (
                 ".org/groups/dev.yaml",
                 "version: 1\nmembers:\n  - alice\n  - bob\n  - prestataire\n".into(),
@@ -1276,6 +1295,80 @@ mod tests {
     use Code::*;
 
     #[test]
+    fn users_directory_is_pushable_only_when_complete() {
+        let f = fx();
+        let admin = "antoine";
+        let mut more = NAMES.to_vec();
+        more.push("zoe");
+        let ok = users_yaml(&more);
+        assert_eq!(
+            check(
+                &f,
+                admin,
+                vec![commit(vec![modify_text(".org/users.yaml", &ok)])]
+            ),
+            vec![]
+        );
+        // A name cited by the rules is missing: refused, the head would be unreadable (503).
+        let partial = users_yaml(
+            &NAMES
+                .iter()
+                .copied()
+                .filter(|n| *n != "bob")
+                .collect::<Vec<_>>(),
+        );
+        let r = lines(
+            &f,
+            admin,
+            vec![commit(vec![modify_text(".org/users.yaml", &partial)])],
+        );
+        assert!(r.iter().any(|l| l.contains("\"bob\" missing")), "{r:?}");
+        // No super-admin left: refused.
+        let r = lines(
+            &f,
+            admin,
+            vec![commit(vec![modify_text(
+                ".org/users.yaml",
+                &ok.replace("    admin: true\n", ""),
+            )])],
+        );
+        assert!(
+            r.iter()
+                .any(|l| l.contains("at least one entry with admin: true")),
+            "{r:?}"
+        );
+        // Old format: refused.
+        let r = lines(
+            &f,
+            admin,
+            vec![commit(vec![modify_text(
+                ".org/users.yaml",
+                &ok.replace("version: 2", "version: 1"),
+            )])],
+        );
+        assert!(r.iter().any(|l| l.contains("version must be 2")), "{r:?}");
+        // Only a super-admin writes the directory.
+        assert!(!check(
+            &f,
+            "bob",
+            vec![commit(vec![modify_text(".org/users.yaml", &ok)])]
+        )
+        .is_empty());
+        // The legacy .org/admins.yaml is no longer a rights file.
+        assert_eq!(
+            lines(
+                &f,
+                admin,
+                vec![commit(vec![add_text(
+                    ".org/admins.yaml",
+                    "version: 1\nadmins:\n  - bob\n"
+                )])]
+            ),
+            vec!["git-acl: denied: .org/admins.yaml: format: file not allowed in .org/"]
+        );
+    }
+
+    #[test]
     fn additions() {
         let f = fx();
         for (u, p) in [
@@ -1306,13 +1399,13 @@ mod tests {
         ] {
             assert_eq!(
                 check(&f, u, vec![commit(vec![add(p, "x")])]),
-                one(p, NonAutorise),
+                one(p, Unauthorized),
                 "{u} {p}"
             );
         }
         assert_eq!(
             lines(&f, "bob", vec![commit(vec![add("rh/nimportequoi/x.md", "x")])]),
-            vec!["git-acl: refusé : rh/nimportequoi/x.md : non-autorise : écriture non autorisée sur ce chemin"]
+            vec!["git-acl: denied: rh/nimportequoi/x.md: unauthorized: write not allowed on this path"]
         );
     }
 
@@ -1326,7 +1419,7 @@ mod tests {
                 "bob",
                 vec![commit(vec![add_text("dev/secret/.permissions", p)])]
             ),
-            one("dev/secret/.permissions", NonAutorise)
+            one("dev/secret/.permissions", Unauthorized)
         );
         assert!(check(
             &f,
@@ -1341,7 +1434,7 @@ mod tests {
                 "carole",
                 vec![commit(vec![add_text(".org/groups/ops.yaml", g)])]
             ),
-            one(".org/groups/ops.yaml", NonAutorise)
+            one(".org/groups/ops.yaml", Unauthorized)
         );
         assert!(check(
             &f,
@@ -1351,9 +1444,9 @@ mod tests {
         .is_empty());
         assert_eq!(
             lines(&f, "antoine", vec![commit(vec![add_text(".org/groups/all.yaml", g)])]),
-            vec!["git-acl: refusé : .org/groups/all.yaml : format : le groupe « all » est intégré, supprimez .org/groups/all.yaml"]
+            vec!["git-acl: denied: .org/groups/all.yaml: format: group \"all\" is built-in, remove .org/groups/all.yaml"]
         );
-        // M11 : rôles calculés sur H, même si un commit précédent du push donne admin.
+        // M11: roles evaluated at H, even if an earlier commit in the push grants admin.
         let elev = "version: 2\ngrants:\n  \"@all\": read\n  \"@rh\": write\n  \"@rh-directors\": admin\n  claire: admin\n";
         assert_eq!(
             check(
@@ -1365,8 +1458,8 @@ mod tests {
                 ]
             ),
             vec![
-                ("rh/.permissions".to_string(), NonAutorise),
-                ("rh/prive/.permissions".to_string(), NonAutorise)
+                ("rh/.permissions".to_string(), Unauthorized),
+                ("rh/prive/.permissions".to_string(), Unauthorized)
             ]
         );
     }
@@ -1381,7 +1474,7 @@ mod tests {
             vec![commit(vec![del("rh/direction/grille-salaires.md", "a")])]
         )
         .is_empty());
-        // S07 : supprimer le visible à côté d'un sous-dossier caché.
+        // S07: deleting a visible file next to a hidden subfolder.
         assert!(check(
             &f,
             "claire",
@@ -1397,11 +1490,11 @@ mod tests {
                     "a"
                 )])]
             ),
-            one("rh/direction/annonce-publique/communique.md", NonAutorise)
+            one("rh/direction/annonce-publique/communique.md", Unauthorized)
         );
         assert_eq!(
             check(&f, "bob", vec![commit(vec![del("dev/.permissions", "a")])]),
-            one("dev/.permissions", NonAutorise)
+            one("dev/.permissions", Unauthorized)
         );
         assert!(check(
             &f,
@@ -1413,13 +1506,13 @@ mod tests {
             lines(
                 &f,
                 "antoine",
-                vec![commit(vec![del(".org/admins.yaml", "a")])]
+                vec![commit(vec![del(".org/users.yaml", "a")])]
             ),
-            vec!["git-acl: refusé : .org/admins.yaml : format : .org/admins.yaml est obligatoire"]
+            vec!["git-acl: denied: .org/users.yaml: format: .org/users.yaml is required"]
         );
         assert_eq!(
             lines(&f, "antoine", vec![commit(vec![del(".org/groups/dev.yaml", "a")])]),
-            vec!["git-acl: refusé : .org/groups/dev.yaml : format : groupe « dev » encore utilisé par company-brain/.permissions"]
+            vec!["git-acl: denied: .org/groups/dev.yaml: format: group \"dev\" is still used by company-brain/.permissions"]
         );
     }
 
@@ -1441,7 +1534,7 @@ mod tests {
                 "carole",
                 vec![commit(vec![modify("rh/politique-rh.md"), modify("rh/direction/grille-salaires.md")])]
             ),
-            vec!["git-acl: refusé : rh/direction/grille-salaires.md : lecteurs-differents : séparez ce commit par dossier ; pour déplacer un fichier, renommez-le seul (git mv) puis modifiez-le dans un commit suivant"]
+            vec!["git-acl: denied: rh/direction/grille-salaires.md: different-readers: split this commit by folder; to move a file, rename it alone (git mv) then edit it in a following commit"]
         );
         assert!(check(
             &f,
@@ -1452,7 +1545,7 @@ mod tests {
             ]
         )
         .is_empty());
-        // M07 : jamais lecteurs-differents quand un chemin est non autorisé.
+        // M07: never different-readers when any path is unauthorized.
         assert_eq!(
             check(
                 &f,
@@ -1462,7 +1555,7 @@ mod tests {
                     modify("rh/politique-rh.md")
                 ])]
             ),
-            one("rh/politique-rh.md", NonAutorise)
+            one("rh/politique-rh.md", Unauthorized)
         );
         assert_eq!(
             check(
@@ -1474,7 +1567,7 @@ mod tests {
                     commit(vec![modify("rh/politique-rh.md")]),
                 ]
             ),
-            one("dev/notes.md", NonAutorise)
+            one("dev/notes.md", Unauthorized)
         );
     }
 
@@ -1492,43 +1585,47 @@ mod tests {
             check_push(&ctx, &[commit(vec![modify_text("dev/.permissions", text)])])
         };
         let msg = |text: &str| {
-            let r = push(text);
+            // An undeclared name is also refused on .org/users.yaml: only the file's own refusal.
+            let r: Vec<_> = push(text)
+                .into_iter()
+                .filter(|r| r.path == "dev/.permissions")
+                .collect();
             assert_eq!(r.len(), 1, "{text}: {r:?}");
             assert_eq!(r[0].code, Format, "{text}");
             r[0].explanation.clone()
         };
-        assert!(msg("version: 2\ngrants: [\n").starts_with("YAML invalide"));
-        assert_eq!(msg("version: 2\nfoo: bar\n"), "clé inconnue « foo »");
+        assert!(msg("version: 2\ngrants: [\n").starts_with("invalid YAML"));
+        assert_eq!(msg("version: 2\nfoo: bar\n"), "unknown key \"foo\"");
         assert!(
-            msg("version: 2\nfiles:\n  a.md:\n    inherit: false\n").starts_with("clé « files »")
+            msg("version: 2\nfiles:\n  a.md:\n    inherit: false\n").starts_with("key \"files\"")
         );
         assert_eq!(
             msg("version: 2\ngrants:\n  bob: owner\n"),
-            "rôle inconnu « owner » (read, write ou admin)"
+            "unknown role \"owner\" (read, write, or admin)"
         );
         assert_eq!(
             msg("version: 2\ngrants:\n  \"@fantome\": read\n"),
-            "groupe inconnu « fantome »"
+            "unknown group \"fantome\""
         );
-        assert_eq!(msg("version: 1\ngrants: {}\n"), "version doit valoir 2");
+        assert_eq!(msg("version: 1\ngrants: {}\n"), "version must be 2");
         assert_eq!(
             msg("version: 2\ninherit: yes\n"),
-            "inherit doit être true ou false"
+            "inherit must be true or false"
         );
         assert_eq!(
             msg("version: 2\ngrants:\n"),
-            "grants doit être un dictionnaire (écrire grants: {} pour n'en donner aucun)"
+            "grants must be a mapping (write grants: {} to grant none)"
         );
         assert_eq!(
             msg("version: 2\ngrants:\n  Bob: read\n"),
-            "principal invalide « Bob » (minuscules uniquement)"
+            "invalid principal \"Bob\" (lowercase only)"
         );
         assert!(msg("version: 2\ngrants: {}\ngrants: {}\n").contains("grants"));
         assert!(
             push("version: 2\ngrants:\n  \"@all\": read\n  \"@dev\": write\n  alice: admin\n")
                 .is_empty()
         );
-        // Trop gros.
+        // Too big.
         let ctx = PushContext {
             user: "alice",
             base: &f.acl,
@@ -1549,16 +1646,16 @@ mod tests {
         let r = check_push(&ctx, &[commit(vec![big])]);
         assert_eq!(
             render_refusals(&r),
-            vec!["git-acl: refusé : dev/.permissions : format : fichier de droits de 65537 octets, limite 65536 octets"]
+            vec!["git-acl: denied: dev/.permissions: format: permission file is 65537 bytes, limit 65536 bytes"]
         );
-        // M13 : non-admin, YAML cassé : non-autorise seul.
+        // M13: non-admin, broken YAML: unauthorized only.
         assert_eq!(
             check(
                 &f,
                 "bob",
                 vec![commit(vec![modify_text("rh/.permissions", "version: [")])]
             ),
-            one("rh/.permissions", NonAutorise)
+            one("rh/.permissions", Unauthorized)
         );
         assert_eq!(
             check(
@@ -1569,7 +1666,7 @@ mod tests {
                     "version: ["
                 )])]
             ),
-            one("rh/direction/.permissions", NonAutorise)
+            one("rh/direction/.permissions", Unauthorized)
         );
     }
 
@@ -1594,11 +1691,11 @@ mod tests {
                     "version: 1\nmembers: []\n"
                 )])]
             ),
-            one(".org/groups/rh.yaml", NonAutorise)
+            one(".org/groups/rh.yaml", Unauthorized)
         );
         assert_eq!(
-            lines(&f, "antoine", vec![commit(vec![modify_text(".org/admins.yaml", "version: 1\nadmins: []\n")])]),
-            vec!["git-acl: refusé : .org/admins.yaml : format : admins doit contenir au moins un identifiant"]
+            lines(&f, "antoine", vec![commit(vec![modify_text(".org/users.yaml", "version: 2\nusers: {}\n")])]),
+            vec!["git-acl: denied: .org/users.yaml: format: users must contain at least one entry with admin: true"]
         );
         assert_eq!(
             lines(
@@ -1606,7 +1703,7 @@ mod tests {
                 "antoine",
                 vec![commit(vec![add_text(".org/notes.md", "x")])]
             ),
-            vec!["git-acl: refusé : .org/notes.md : format : fichier non autorisé dans .org/"]
+            vec!["git-acl: denied: .org/notes.md: format: file not allowed in .org/"]
         );
         assert!(lines(
             &f,
@@ -1617,7 +1714,7 @@ mod tests {
             )])]
         )[0]
         .contains("owners"));
-        // Groupe créé puis utilisé dans le même push : accepté ; dans l'ordre inverse, refusé.
+        // Group created then used in the same push: accepted; reverse order: refused.
         let g = add_text(
             ".org/groups/marketing.yaml",
             "version: 1\nmembers: [julien]\n",
@@ -1636,7 +1733,7 @@ mod tests {
             check(&f, "antoine", vec![commit(vec![p]), commit(vec![g])]),
             one("juridique/.permissions", Format)
         );
-        // Groupe inutilisé supprimé.
+        // Unused group deleted.
         let mut f2 = fx();
         f2.rights.insert(
             ".org/groups/inutile.yaml".into(),
@@ -1655,7 +1752,7 @@ mod tests {
                 "carole",
                 vec![commit(vec![del(".org/groups/inutile.yaml", "a")])]
             ),
-            one(".org/groups/inutile.yaml", NonAutorise)
+            one(".org/groups/inutile.yaml", Unauthorized)
         );
     }
 
@@ -1676,15 +1773,15 @@ mod tests {
         ] {
             assert_eq!(
                 check(&f, u, vec![commit(vec![add(p, "x")])]),
-                one(p, NonAutorise),
+                one(p, Unauthorized),
                 "{u} {p}"
             );
         }
         assert_eq!(
             lines(&f, "alice", vec![commit(vec![add("dev/.Permissions", "x")])]),
-            vec!["git-acl: refusé : dev/.Permissions : format : nom réservé, seul .permissions (en minuscules) est accepté"]
+            vec!["git-acl: denied: dev/.Permissions: format: reserved name, only lowercase .permissions is accepted"]
         );
-        // Forme Unicode : « é » composé contre « e » + accent.
+        // Unicode normalization: composed e-acute vs e + combining accent.
         let mut f2 = fx();
         f2.paths.push("dev/r\u{e9}sum\u{e9}.md".into());
         assert_eq!(
@@ -1693,7 +1790,7 @@ mod tests {
                 "bob",
                 vec![commit(vec![add("dev/re\u{301}sume\u{301}.md", "x")])]
             ),
-            one("dev/re\u{301}sume\u{301}.md", NonAutorise)
+            one("dev/re\u{301}sume\u{301}.md", Unauthorized)
         );
         let r = check(
             &f,
@@ -1713,7 +1810,7 @@ mod tests {
                 commit(vec![add("dev/brouillon.md", "y")])
             ]
         )[0]
-        .contains("format : nom ambigu"));
+        .contains("format: ambiguous name"));
     }
 
     #[test]
@@ -1734,7 +1831,7 @@ mod tests {
                 vec![commit(vec![add(".gitmodules", "y"), sm.clone()])]
             ),
             vec![
-                (".gitmodules".to_string(), NonAutorise),
+                (".gitmodules".to_string(), Unauthorized),
                 ("dev/sm".to_string(), Format)
             ]
         );
@@ -1742,20 +1839,20 @@ mod tests {
         big.new.as_mut().unwrap().size = 1001;
         assert_eq!(
             check(&f, "bob", vec![commit(vec![big.clone()])]),
-            one("dev/demo.mp4", FichierTropGros)
+            one("dev/demo.mp4", FileTooLarge)
         );
         let mut hidden_big = add("rh/direction/demo.mp4", "x");
         hidden_big.new.as_mut().unwrap().size = 1001;
         assert_eq!(
             check(&f, "bob", vec![commit(vec![hidden_big])]),
-            one("rh/direction/demo.mp4", NonAutorise)
+            one("rh/direction/demo.mp4", Unauthorized)
         );
     }
 
     #[test]
     fn moves() {
         let f = fx();
-        // X01 : renommage dans le même dossier.
+        // X01: rename within the same folder.
         assert!(check(
             &f,
             "bob",
@@ -1765,7 +1862,7 @@ mod tests {
             ])]
         )
         .is_empty());
-        // X02, X03 : non autorisé d'un côté.
+        // X02, X03: unauthorized on one side.
         assert_eq!(
             check(
                 &f,
@@ -1775,7 +1872,7 @@ mod tests {
                     add("rh/notes.md", "a")
                 ])]
             ),
-            one("rh/notes.md", NonAutorise)
+            one("rh/notes.md", Unauthorized)
         );
         assert_eq!(
             check(
@@ -1786,9 +1883,9 @@ mod tests {
                     add("dev/politique-rh.md", "a")
                 ])]
             ),
-            one("rh/politique-rh.md", NonAutorise)
+            one("rh/politique-rh.md", Unauthorized)
         );
-        // X04 : renommage seul vers un dossier fermé, accepté.
+        // X04: rename-only into a closed folder, accepted.
         assert!(check(
             &f,
             "carole",
@@ -1798,7 +1895,7 @@ mod tests {
             ])]
         )
         .is_empty());
-        // X05 : avec modification.
+        // X05: rename with modification.
         assert_eq!(
             check(
                 &f,
@@ -1808,9 +1905,9 @@ mod tests {
                     add("rh/direction/note-interne.md", "b")
                 ])]
             ),
-            one("rh/direction/note-interne.md", LecteursDifferents)
+            one("rh/direction/note-interne.md", DifferentReaders)
         );
-        // X06 : vers un dossier plus ouvert.
+        // X06: move into a more open folder.
         assert_eq!(
             check(
                 &f,
@@ -1820,9 +1917,9 @@ mod tests {
                     add("rh/grille-salaires.md", "a")
                 ])]
             ),
-            one("rh/direction/grille-salaires.md", LecteursDifferents)
+            one("rh/direction/grille-salaires.md", DifferentReaders)
         );
-        // Deux destinations aux lecteurs différents.
+        // Two destinations with different readers.
         assert_eq!(
             check(
                 &f,
@@ -1834,7 +1931,7 @@ mod tests {
                     add("dev/politique-rh.md", "b"),
                 ])]
             ),
-            one("dev/politique-rh.md", LecteursDifferents)
+            one("dev/politique-rh.md", DifferentReaders)
         );
     }
 
@@ -1873,15 +1970,15 @@ mod tests {
     #[test]
     fn at_most_twenty_lines() {
         let r: Vec<Refusal> = (0..25)
-            .map(|i| Refusal::new(format!("f{i:02}"), NonAutorise))
+            .map(|i| Refusal::new(format!("f{i:02}"), Unauthorized))
             .collect();
         let l = render_refusals(&r);
         assert_eq!(l.len(), 21);
-        assert_eq!(l[20], "git-acl: … et 5 autres");
+        assert_eq!(l[20], "git-acl: … and 5 more");
     }
 
-    /// SEC-14 : un `.permissions` dans un dossier que le filtre josh ne sait pas écrire, ou le
-    /// déplacement d'un fichier au nom exotique vers des lecteurs différents, est refusé.
+    /// SEC-14: a `.permissions` in a folder that the josh filter cannot express, or moving a
+    /// file with an exotic name across different readers, is refused.
     #[test]
     fn control_characters_in_names_are_refused() {
         let f = fx();
@@ -1895,9 +1992,9 @@ mod tests {
     fn exotic_folder_names_are_refused() {
         let f = fx();
         for p in [
-            "dev/à voir/.permissions",
+            "dev/\u{00e0} review/.permissions",
             "dev/a]:[::rh/.permissions",
-            "dev/nom avec espace/.permissions",
+            "dev/name with space/.permissions",
         ] {
             assert_eq!(
                 check(&f, "alice", vec![commit(vec![add(p, "x")])]),
@@ -1905,20 +2002,20 @@ mod tests {
                 "{p}"
             );
         }
-        // Un fichier ordinaire au nom exotique reste accepté là où il est créé.
+        // An ordinary file with an exotic name is still accepted where created.
         assert!(check(
             &f,
             "bob",
-            vec![commit(vec![add("dev/nom avec espace.md", "e")])]
+            vec![commit(vec![add("dev/name with space.md", "e")])]
         )
         .is_empty());
-        // Son déplacement vers un dossier aux lecteurs différents est refusé.
+        // Moving it to a folder with different readers is refused.
         let mv = vec![commit(vec![
             del("rh/x y.md", "e"),
             add("rh/direction/x y.md", "e"),
         ])];
         assert_eq!(check(&f, "carole", mv), one("rh/direction/x y.md", Format));
-        // Même déplacement avec un nom ordinaire : accepté (vers un dossier plus fermé).
+        // Same move with an ordinary name: accepted (into a more restricted folder).
         let mv = vec![commit(vec![
             del("rh/xy.md", "e"),
             add("rh/direction/xy.md", "e"),
@@ -1941,9 +2038,9 @@ mod tests {
     fn upstream_failures_are_classified_in_order() {
         use UpstreamFailure::*;
         let c = classify_upstream_failure;
-        // 1. tête déplacée : toujours un conflit.
+        // 1. tip moved: always a conflict.
         assert_eq!(c("remote: Permission denied", true), Conflict);
-        // 2. droits.
+        // 2. permissions.
         for s in [
             "remote: Write access to repository not granted: the token is read-only",
             "remote: Permission to o/r.git denied to bot.",
@@ -1957,7 +2054,7 @@ mod tests {
         ] {
             assert_eq!(c(s, false), Denied, "{s}");
         }
-        // 3. conflits.
+        // 3. conflicts.
         for s in [
             " ! [rejected] main -> main (non-fast-forward)",
             " ! [rejected] main -> main (fetch first)",
@@ -1966,7 +2063,7 @@ mod tests {
         ] {
             assert_eq!(c(s, false), Conflict, "{s}");
         }
-        // 4. règles de l'amont.
+        // 4. upstream rules.
         for s in [
             "remote: error: GH006: Protected branch update failed",
             "remote: error: GH013: Repository rule violations found",
@@ -1976,12 +2073,12 @@ mod tests {
         ] {
             assert_eq!(c(s, false), Rejected, "{s}");
         }
-        // Un refus de droits l'emporte sur un conflit mentionné ensuite.
+        // A permissions denial wins over a conflict mentioned later.
         assert_eq!(c("permission denied\nnon-fast-forward", false), Denied);
-        // 5. sinon.
+        // 5. otherwise.
         assert_eq!(c("error: RPC failed; HTTP 500", false), Unknown);
         assert_eq!(c("", false), Unknown);
-        // « permission to » sans « denied » sur la même ligne : pas un refus de droits.
+        // "permission to" without "denied" on the same line: not a permissions denial.
         assert_eq!(c("permission to push\nwas denied", false), Unknown);
     }
 
@@ -1993,11 +2090,11 @@ mod tests {
         assert_eq!(Rejected.explanation(), UPSTREAM_REJECTED);
         assert_eq!(
             Unknown.explanation(),
-            "le dépôt amont n'a pas enregistré l'écriture : réessayez, puis prévenez l'administrateur si l'échec persiste"
+            "the upstream repository did not accept the push: try again, then contact the administrator if the failure persists"
         );
         assert_eq!(
             [Conflict, Denied, Rejected, Unknown].map(|f| f.cause()),
-            ["conflit", "droits", "rejet", "inconnu"]
+            ["conflict", "permissions", "rejected", "unknown"]
         );
         for f in [Denied, Rejected, Unknown] {
             assert!(!f.explanation().contains("pull --rebase"), "{f:?}");
@@ -2007,7 +2104,7 @@ mod tests {
     #[test]
     fn upstream_refusal_line_never_carries_git_output() {
         let r5 = "remote: Write access to repository not granted: SECRET-X\n\
-                  To http://svc:jeton@josh/r.git\n ! [remote rejected] main (pre-receive hook declined)";
+                  To http://svc:token@josh/r.git\n ! [remote rejected] main (pre-receive hook declined)";
         for (stderr, moved) in [
             (r5, false),
             (" ! [rejected] main -> main (fetch first)", false),
@@ -2019,13 +2116,13 @@ mod tests {
             ("remote: Permission denied SECRET-X", true),
         ] {
             let f = classify_upstream_failure(stderr, moved);
-            let line = Refusal::with("refs/heads/main", Code::Amont, f.explanation()).line();
+            let line = Refusal::with("refs/heads/main", Code::Upstream, f.explanation()).line();
             assert!(
-                line.starts_with("git-acl: refusé : refs/heads/main : amont : "),
+                line.starts_with("git-acl: denied: refs/heads/main: upstream: "),
                 "{line}"
             );
             assert!(
-                !line.contains("SECRET") && !line.contains("remote") && !line.contains("jeton")
+                !line.contains("SECRET") && !line.contains("remote") && !line.contains("token")
             );
         }
         assert_eq!(

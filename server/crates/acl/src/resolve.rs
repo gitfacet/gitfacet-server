@@ -1,4 +1,4 @@
-//! Rôle effectif d'un utilisateur sur un chemin (algorithme de permissions-spec.md §2).
+//! Effective role of a user on a path (algorithm from permissions-spec.md §2).
 
 use crate::model::{Acl, Role, Scope};
 
@@ -10,7 +10,7 @@ pub fn base_name(path: &str) -> &str {
     path.rfind('/').map_or(path, |i| &path[i + 1..])
 }
 
-/// Dossiers de la racine jusqu'à `dir` inclus : `""`, `a`, `a/b`, …
+/// Folders from root down to `dir` inclusive: `""`, `a`, `a/b`, …
 fn dir_chain(dir: &str) -> impl Iterator<Item = &str> {
     std::iter::once("").chain(
         dir.match_indices('/')
@@ -24,9 +24,9 @@ impl Acl {
         self.admins.contains(user)
     }
 
-    /// Vrai si `user` a un rôle d'écriture quelque part (super-admin, ou une portée qui lui
-    /// donne `write` ou `admin`). Faux : tout push de cette identité sera refusé, la passerelle
-    /// répond sans lire le corps (SEC-04).
+    /// True if `user` has a write role anywhere (super-admin, or any scope granting `write`
+    /// or `admin`). False: any push by this identity will be rejected, so the gateway responds
+    /// without reading the body (SEC-04).
     pub fn may_write_somewhere(&self, user: &str) -> bool {
         self.is_admin(user)
             || self.perms.values().any(|p| {
@@ -38,7 +38,7 @@ impl Acl {
             })
     }
 
-    /// `@all` (intégré) désigne toute personne authentifiée, sans fichier de groupe.
+    /// `@all` (built-in) matches every authenticated person, without a group file.
     pub(crate) fn matches(&self, principal: &str, user: &str) -> bool {
         match principal.strip_prefix('@') {
             Some(crate::model::ALL_GROUP) => true,
@@ -57,7 +57,7 @@ impl Acl {
             .fold(base, |a, r| a.max(Some(r)))
     }
 
-    /// Rôle sur un dossier (`""` = racine). `None` = invisible.
+    /// Role on a folder (`""` = root). `None` = invisible.
     pub fn dir_role(&self, user: &str, dir: &str) -> Option<Role> {
         if self.is_admin(user) {
             return Some(Role::Admin);
@@ -68,7 +68,7 @@ impl Acl {
         })
     }
 
-    /// Rôle sur un fichier, surcharges `files:` comprises. `None` = invisible.
+    /// Role on a file, including `files:` overrides. `None` = invisible.
     pub fn file_role(&self, user: &str, path: &str) -> Option<Role> {
         if self.is_admin(user) {
             return Some(Role::Admin);
