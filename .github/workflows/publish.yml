@@ -1,18 +1,17 @@
-# Publication de l'image gitfacet-server : ghcr.io/gitfacet/gitfacet-server, et Docker Hub si
-# le dépôt de destination est configuré.
+# Publish the gitfacet-server image: ghcr.io/gitfacet/gitfacet-server, and Docker Hub if
+# the target repository is configured.
 #
-# Ce workflow détient des droits d'écriture. Il ne se lance donc JAMAIS sur du code non relu :
-#   - déclencheurs : `push` sur `main` ou sur une étiquette `vX.Y.Z`, et lancement manuel
-#     depuis `main` ou une étiquette `v…` — aucun déclencheur lié aux PR, aucun enchaînement
-#     sur un autre workflow ;
-#   - `permissions: {}` au niveau du workflow ;
-#   - `verify` : lecture seule, aucun secret, aucun environnement ; rejoue les contrôles sur le
-#     commit exact et refuse une étiquette posée sur un commit absent de `main` ;
-#   - `publish` : seul job dans l'environnement protégé `release` (seul à voir le jeton Docker
-#     Hub et à pouvoir écrire dans le registre et signer la provenance) ;
-#   - `verify-published` : aucun droit, aucun secret ; tire l'image sans s'identifier, ce qui
-#     prouve qu'elle est publique, puis la démarre.
-# Actions épinglées par empreinte de commit (40 caractères) ; outils en version exacte.
+# This workflow holds write permissions. It therefore NEVER runs on unreviewed code:
+#   - triggers: `push` to `main` or a `vX.Y.Z` tag, and manual dispatch from `main` or a `v…` tag —
+#     no PR triggers, no chaining onto another workflow;
+#   - `permissions: {}` at workflow level;
+#   - `verify`: read-only, no secrets, no environment; replays checks on the exact commit and
+#     rejects any tag pointing to a commit not on `main`;
+#   - `publish`: only job in the protected `release` environment (only job with access to the Docker
+#     Hub token, registry write permissions, and provenance signing);
+#   - `verify-published`: no permissions, no secrets; pulls the image anonymously to prove it is
+#     public, then starts it.
+# Actions pinned by 40-character commit SHA; tools pinned to exact versions.
 name: publish
 
 on:
@@ -37,7 +36,7 @@ env:
 
 jobs:
   verify:
-    name: contrôles sur le commit à publier
+    name: checks on commit to publish
     if: >-
       github.repository == 'gitfacet/gitfacet-server' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -50,9 +49,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # PUBLIC_MANIFEST.json doit décrire l'arbre réellement présent (tout sauf lui-même et
-      # .github/) : chemin, bit exécutable et contenu de chaque fichier.
-      - name: Manifeste — empreinte de l'arbre
+      # PUBLIC_MANIFEST.json must describe the actual tree present (everything except itself and
+      # .github/): path, executable bit, and contents of every file.
+      - name: Manifest — tree hash
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -70,7 +69,7 @@ jobs:
                   path = os.path.join(base, name)
                   st = os.lstat(path)
                   if not stat.S_ISREG(st.st_mode):
-                      sys.exit(f"fichier non ordinaire dans l'arbre : {rel}")
+                      sys.exit(f"non-regular file in tree: {rel}")
                   mode = "100755" if st.st_mode & 0o100 else "100644"
                   with open(path, "rb") as f:
                       digest = hashlib.sha256(f.read()).hexdigest()
@@ -80,28 +79,28 @@ jobs:
           with open("PUBLIC_MANIFEST.json", encoding="utf-8") as f:
               want = json.load(f)["oss_tree_sha256"]
           if got != want:
-              sys.exit(f"PUBLIC_MANIFEST.json annonce {want}, l'arbre vaut {got} : "
-                       "le code de ce dépôt se modifie par la PR de synchronisation")
+              sys.exit(f"PUBLIC_MANIFEST.json declares {want}, tree is {got}: "
+                       "code in this repository is updated via the sync PR")
           print("oss_tree_sha256 =", got)
           PY
-      # Une étiquette ne publie que du code déjà fusionné dans main (donc relu).
-      - name: Étiquette — le commit doit appartenir à main
+      # A tag only publishes code already merged into main (and therefore reviewed).
+      - name: Tag — commit must belong to main
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::étiquette inattendue : $GITHUB_REF_NAME (vX.Y.Z attendu)"; exit 1; }
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag: $GITHUB_REF_NAME (expected vX.Y.Z)"; exit 1; }
           git fetch --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || {
-            echo "::error::le commit $GITHUB_SHA de l'étiquette $GITHUB_REF_NAME n'appartient pas à main"
+            echo "::error::commit $GITHUB_SHA for tag $GITHUB_REF_NAME does not belong to main"
             exit 1
           }
-      - name: Version de Rust (versions.env)
+      - name: Rust version (versions.env)
         id: versions
         run: |
           set -euo pipefail
           rust_tag=$(sed -n 's/^RUST_TAG=//p' versions.env)
           rust="${rust_tag%%-*}"
-          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::RUST_TAG inattendu dans versions.env"; exit 1; }
+          [[ "$rust" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected RUST_TAG in versions.env"; exit 1; }
           echo "rust=$rust" >>"$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -119,7 +118,7 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
-      - name: Installer trivy et zizmor (versions exactes, empreinte vérifiée)
+      - name: Install trivy and zizmor (exact versions, verified checksum)
         run: |
           set -euo pipefail
           curl -fsSL -o /tmp/trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
@@ -128,15 +127,15 @@ jobs:
           tar -xzf /tmp/trivy.tgz -C "$HOME/.local/bin" trivy
           pipx install "zizmor==${ZIZMOR_VERSION}"
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
-      - name: trivy config (Dockerfile et fichiers de déploiement)
+      - name: trivy config (Dockerfile and deployment files)
         run: trivy config --exit-code 1 --severity HIGH,CRITICAL .
-      - name: trivy fs (secrets dans les sources)
+      - name: trivy fs (secrets in sources)
         run: trivy fs --scanners secret --exit-code 1 .
-      - name: zizmor (analyse statique des workflows)
+      - name: zizmor (static workflow analysis)
         run: zizmor --offline .github/workflows
 
   publish:
-    name: construction multi-architecture, publication, provenance
+    name: multi-arch build, publish, provenance
     needs: [verify]
     if: >-
       github.repository == 'gitfacet/gitfacet-server' &&
@@ -145,21 +144,21 @@ jobs:
     timeout-minutes: 150
     environment: release
     permissions:
-      contents: read # lire le commit à construire
-      packages: write # pousser l'image sur GHCR
-      id-token: write # identité du workflow pour signer la provenance (Sigstore)
-      attestations: write # enregistrer l'attestation de provenance
+      contents: read # read commit to build
+      packages: write # push image to GHCR
+      id-token: write # workflow identity for signing provenance (Sigstore)
+      attestations: write # record provenance attestation
     outputs:
       digest: ${{ steps.build.outputs.digest }}
       channel: ${{ steps.meta.outputs.channel }}
       dockerhub_image: ${{ steps.hub.outputs.image }}
     steps:
-      # Commit exact de l'événement (github.sha), jeton non conservé dans le dossier de travail.
+      # Exact event commit (github.sha); credentials not persisted in working directory.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
-      - name: Docker Hub — destination configurée ?
+      - name: Docker Hub — target configured?
         id: hub
         env:
           DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPO }}
@@ -168,23 +167,23 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$DOCKERHUB_REPO" ] || [ -z "$DOCKERHUB_USERNAME" ]; then
-            echo "::notice::Docker Hub ignoré : variables DOCKERHUB_REPO et DOCKERHUB_USERNAME absentes de l'environnement release"
+            echo "::notice::Skipping Docker Hub: DOCKERHUB_REPO and DOCKERHUB_USERNAME variables are not set in the release environment"
             echo "enabled=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           if [ -z "$DOCKERHUB_TOKEN" ]; then
-            echo "::warning::Docker Hub ignoré : secret DOCKERHUB_TOKEN absent de l'environnement release"
+            echo "::warning::Skipping Docker Hub: DOCKERHUB_TOKEN secret is not set in the release environment"
             echo "enabled=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
           [[ "$DOCKERHUB_REPO" =~ ^[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] || {
-            echo "::error::DOCKERHUB_REPO invalide (attendu : compte/dépôt, en minuscules)"
+            echo "::error::invalid DOCKERHUB_REPO (expected: lowercase account/repo)"
             exit 1
           }
           echo "enabled=true" >>"$GITHUB_OUTPUT"
           echo "image=$DOCKERHUB_REPO" >>"$GITHUB_OUTPUT"
 
-      - name: Étiquettes et libellés de l'image
+      - name: Image tags and labels
         id: meta
         env:
           HUB_IMAGE: ${{ steps.hub.outputs.image }}
@@ -194,12 +193,12 @@ jobs:
             refs/heads/main) channel=latest ;;
             refs/tags/v*)
               channel="${GITHUB_REF_NAME#v}"
-              [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::étiquette inattendue : $GITHUB_REF_NAME"; exit 1; }
+              [[ "$channel" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::unexpected tag: $GITHUB_REF_NAME"; exit 1; }
               ;;
-            *) echo "::error::référence non publiable : $GITHUB_REF"; exit 1 ;;
+            *) echo "::error::unpublishable ref: $GITHUB_REF"; exit 1 ;;
           esac
           tree=$(python3 -c 'import json; print(json.load(open("PUBLIC_MANIFEST.json"))["oss_tree_sha256"])')
-          [[ "$tree" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::oss_tree_sha256 invalide dans PUBLIC_MANIFEST.json"; exit 1; }
+          [[ "$tree" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::invalid oss_tree_sha256 in PUBLIC_MANIFEST.json"; exit 1; }
           {
             echo "channel=$channel"
             echo "tags<<__EOF__"
@@ -221,14 +220,14 @@ jobs:
             echo "__EOF__"
           } >>"$GITHUB_OUTPUT"
 
-      # Émulation arm64 : image binfmt épinglée par empreinte (index multi-architecture).
+      # arm64 emulation: binfmt image pinned by digest (multi-architecture index).
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
           platforms: arm64
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Connexion à GHCR (jeton du workflow)
+      - name: Log in to GHCR (workflow token)
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -236,7 +235,7 @@ jobs:
           password: ${{ github.token }}
           logout: true
 
-      - name: Connexion à Docker Hub
+      - name: Log in to Docker Hub
         if: steps.hub.outputs.enabled == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -244,9 +243,9 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           logout: true
 
-      # Aucun cache partagé ici : une publication ne repart jamais d'un cache qu'un autre
-      # workflow aurait pu écrire.
-      - name: Construire et publier (linux/amd64, linux/arm64)
+      # No shared cache here: a release build never starts from a cache another workflow
+      # could have written.
+      - name: Build and publish (linux/amd64, linux/arm64)
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
@@ -260,7 +259,7 @@ jobs:
           provenance: mode=max
           sbom: true
 
-      - name: Attestation de provenance signée (GHCR)
+      - name: Signed provenance attestation (GHCR)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -268,7 +267,7 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Attestation de provenance signée (Docker Hub)
+      - name: Signed provenance attestation (Docker Hub)
         if: steps.hub.outputs.enabled == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -277,7 +276,7 @@ jobs:
           push-to-registry: true
           create-storage-record: false
 
-      - name: Résumé
+      - name: Summary
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           CHANNEL: ${{ steps.meta.outputs.channel }}
@@ -285,16 +284,16 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### Image publiée"
+            echo "### Published image"
             echo ""
             echo "- \`$IMAGE:$CHANNEL\`"
             echo "- \`$IMAGE@$DIGEST\`"
             if [ -n "$HUB_IMAGE" ]; then echo "- \`docker.io/$HUB_IMAGE:$CHANNEL\`"; fi
-            echo "- commit : \`$GITHUB_SHA\`"
+            echo "- commit: \`$GITHUB_SHA\`"
           } >>"$GITHUB_STEP_SUMMARY"
 
   verify-published:
-    name: l'image publiée est publique et démarre
+    name: published image is public and starts
     needs: [publish]
     if: >-
       github.repository == 'gitfacet/gitfacet-server' &&
@@ -307,28 +306,28 @@ jobs:
       CHANNEL: ${{ needs.publish.outputs.channel }}
       HUB_IMAGE: ${{ needs.publish.outputs.dockerhub_image }}
     steps:
-      # Dossier de configuration Docker vide : aucun identifiant ne peut servir au tirage.
-      - name: Tirage anonyme depuis GHCR, par empreinte
+      # Empty Docker config directory: no credentials can be used for the pull.
+      - name: Anonymous pull from GHCR by digest
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::empreinte absente ou invalide"; exit 1; }
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonyme"
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::missing or invalid digest"; exit 1; }
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"
           mkdir -p "$DOCKER_CONFIG"
           docker pull "$IMAGE@$DIGEST" || {
-            echo "::error::tirage anonyme refusé : le paquet GHCR n'est pas public (réglage « Package visibility »)"
+            echo "::error::anonymous pull denied: GHCR package is not public (check Package visibility setting)"
             exit 1
           }
-      - name: Commit et utilisateur inscrits dans l'image
+      - name: Commit and user recorded in image
         run: |
           set -euo pipefail
           img="$IMAGE@$DIGEST"
           rev=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$img")
-          [ "$rev" = "$GITHUB_SHA" ] || { echo "::error::image construite depuis $rev, $GITHUB_SHA attendu"; exit 1; }
+          [ "$rev" = "$GITHUB_SHA" ] || { echo "::error::image built from $rev, expected $GITHUB_SHA"; exit 1; }
           src=$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' "$img")
-          [ "$src" = "$SOURCE_URL" ] || { echo "::error::libellé source inattendu : $src"; exit 1; }
+          [ "$src" = "$SOURCE_URL" ] || { echo "::error::unexpected source label: $src"; exit 1; }
           user=$(docker inspect --format '{{.Config.User}}' "$img")
-          [ "$user" = "2001:2001" ] || { echo "::error::utilisateur de l'image : $user (2001:2001 attendu)"; exit 1; }
-      - name: Démarrage — UID 2001 et /healthz
+          [ "$user" = "2001:2001" ] || { echo "::error::image user: $user (expected 2001:2001)"; exit 1; }
+      - name: Startup — UID 2001 and /healthz
         run: |
           set -euo pipefail
           docker run -d --name smoke -p 127.0.0.1:19090:19090 \
@@ -345,18 +344,18 @@ jobs:
           docker logs smoke >"$RUNNER_TEMP/smoke.log" 2>&1 || true
           docker rm -f smoke >/dev/null
           [ "$code" = 200 ] || { cat "$RUNNER_TEMP/smoke.log"; echo "::error::/healthz=$code"; exit 1; }
-          [ "$uid" = 2001 ] || { echo "::error::processus lancé en UID $uid (2001 attendu)"; exit 1; }
-      - name: Étiquette GHCR — même empreinte
+          [ "$uid" = 2001 ] || { echo "::error::process running as UID $uid (expected 2001)"; exit 1; }
+      - name: GHCR tag — same digest
         run: |
           set -euo pipefail
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonyme"
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"
           got=$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{ .Manifest.Digest }}')
-          [ "$got" = "$DIGEST" ] || { echo "::error::$IMAGE:$CHANNEL pointe sur $got, $DIGEST attendu"; exit 1; }
-      - name: Docker Hub — manifeste publié, même empreinte
+          [ "$got" = "$DIGEST" ] || { echo "::error::$IMAGE:$CHANNEL points to $got, expected $DIGEST"; exit 1; }
+      - name: Docker Hub — published manifest, same digest
         if: needs.publish.outputs.dockerhub_image != ''
         run: |
           set -euo pipefail
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonyme"
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-anonymous"
           got=$(docker buildx imagetools inspect "docker.io/$HUB_IMAGE:$CHANNEL" --format '{{ .Manifest.Digest }}')
-          [ "$got" = "$DIGEST" ] || { echo "::error::docker.io/$HUB_IMAGE:$CHANNEL pointe sur $got, $DIGEST attendu"; exit 1; }
+          [ "$got" = "$DIGEST" ] || { echo "::error::docker.io/$HUB_IMAGE:$CHANNEL points to $got, expected $DIGEST"; exit 1; }
           docker buildx imagetools inspect "docker.io/$HUB_IMAGE@$DIGEST" >/dev/null
