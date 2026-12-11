@@ -147,7 +147,7 @@ mod tests {
     fn subject_wins_over_email_and_derived_name() {
         let a = acl(DIR);
         assert_eq!(
-            a.resolve_person(who("user_1", Some("et@gmail.com"), "et")),
+            a.resolve_person(who("user_1", Some("et@example.test"), "et")),
             Ok(Person::Bound("etienne".into()))
         );
     }
@@ -178,11 +178,11 @@ mod tests {
     fn a_declared_name_is_never_taken_by_another_account() {
         let a = acl(DIR);
         assert_eq!(
-            a.resolve_person(who("user_7", Some("etienne@gmail.com"), "etienne")),
+            a.resolve_person(who("user_7", Some("etienne@example.test"), "etienne")),
             Err(DirectoryError::NameTaken("etienne".into()))
         );
         assert_eq!(
-            a.resolve_person(who("user_7", Some("zoe@gmail.com"), "zoe")),
+            a.resolve_person(who("user_7", Some("zoe@example.test"), "zoe")),
             Err(DirectoryError::Unlisted)
         );
     }

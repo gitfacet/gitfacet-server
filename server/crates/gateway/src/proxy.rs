@@ -1553,17 +1553,17 @@ mod tests {
             }
         };
         // Right subject regardless of provider-derived name: etienne (super-admin).
-        let (status, _, _) = go("et", "oidc:user_e:et@gmail.com").await;
+        let (status, _, _) = go("et", "oidc:user_e:et@example.test").await;
         assert_eq!(status, StatusCode::OK);
         // Another account whose derived name is "etienne": refused, never gets etienne's rights.
-        let (status, _, body) = go("etienne", "oidc:user_x:etienne@gmail.com").await;
+        let (status, _, body) = go("etienne", "oidc:user_x:etienne@example.test").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
         // Entry without sub: verified email binds claire (@rh), regardless of derived name.
         let (status, _, _) = go("cl", "oidc:user_c:claire@acme.test").await;
         assert_eq!(status, StatusCode::OK);
         // Unlisted in directory: refused with the same opaque 403.
-        let (status, _, body) = go("zoe", "oidc:user_z:zoe@gmail.com").await;
+        let (status, _, body) = go("zoe", "oidc:user_z:zoe@example.test").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&body).contains("account not authorized"));
     }
