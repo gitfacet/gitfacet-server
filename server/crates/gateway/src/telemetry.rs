@@ -1483,12 +1483,45 @@ mod tests {
     #[derive(Clone, Default)]
     struct Logs(Arc<std::sync::Mutex<Vec<String>>>);
 
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logs {
+    thread_local! {
+        /// The capture installed on this thread, if any.
+        static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Global subscriber layer that hands each event to the current thread's [`Logs`].
+    ///
+    /// A per-test scoped subscriber (`set_default`) loses events under parallel tests:
+    /// `tracing` caches each callsite's interest and the global max level, and while only one
+    /// dispatcher is registered it recomputes them from whichever thread does the rebuild, so a
+    /// thread without a subscriber can switch the test's events off. One global subscriber,
+    /// installed once and never dropped, keeps them enabled everywhere.
+    struct ToCurrentThread;
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ToCurrentThread {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
+            CAPTURE.with(|c| {
+                if let Some(logs) = c.borrow().as_ref() {
+                    logs.record(event);
+                }
+            });
+        }
+    }
+
+    /// Stops the capture of the current thread when dropped.
+    struct CaptureGuard;
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            CAPTURE.with(|c| c.borrow_mut().take());
+        }
+    }
+
+    impl Logs {
+        fn record(&self, event: &tracing::Event<'_>) {
             struct V(String);
             impl tracing::field::Visit for V {
                 fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
@@ -1499,14 +1532,20 @@ mod tests {
             event.record(&mut v);
             self.0.lock().unwrap().push(v.0);
         }
-    }
 
-    impl Logs {
-        fn install(&self) -> tracing::subscriber::DefaultGuard {
-            tracing::subscriber::set_default(tracing_subscriber::layer::SubscriberExt::with(
-                tracing_subscriber::Registry::default(),
-                self.clone(),
-            ))
+        fn install(&self) -> CaptureGuard {
+            static GLOBAL: std::sync::Once = std::sync::Once::new();
+            GLOBAL.call_once(|| {
+                tracing::subscriber::set_global_default(
+                    tracing_subscriber::layer::SubscriberExt::with(
+                        tracing_subscriber::Registry::default(),
+                        ToCurrentThread,
+                    ),
+                )
+                .expect("no other global tracing subscriber in the gateway's unit tests")
+            });
+            CAPTURE.with(|c| *c.borrow_mut() = Some(self.clone()));
+            CaptureGuard
         }
 
         fn take(&self) -> Vec<String> {
