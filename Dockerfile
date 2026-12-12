@@ -9,14 +9,29 @@
 
 ARG RUST_TAG=1.91.1-alpine3.22
 ARG RUST_DIGEST=sha256:8efbfb788786eeb127adc581394349c5fb567712156e0f8c2e499acadbc23756
+ARG CARGO_CHEF_VERSION=0.1.78
 ARG JOSH_TAG=r26.08.28
 ARG JOSH_DIGEST=sha256:3c4fa03fffcd1578d613660889bf1ea8f59388a38b8301b1fba82f786d6b5a4b
 
 # --- Build: musl binary compatible with the josh image's Alpine base. ---
-FROM rust:${RUST_TAG}@${RUST_DIGEST} AS build
-# Build stage only (never in the final image): musl headers for ring.
-RUN apk add --no-cache musl-dev
+# Dependencies are compiled in their own layer (cargo-chef), keyed on the Cargo manifests and
+# lock file only: a change to the gateway's own sources reuses it and recompiles only the
+# workspace crates. Same flags in both steps (--release --locked -p), so the final binary is
+# the one a single `cargo build` gives.
+FROM rust:${RUST_TAG}@${RUST_DIGEST} AS chef
+ARG CARGO_CHEF_VERSION
+# Build stages only (never in the final image): musl headers for ring, pinned cargo-chef.
+RUN apk add --no-cache musl-dev \
+ && cargo install --locked "cargo-chef@${CARGO_CHEF_VERSION}"
 WORKDIR /src
+
+FROM chef AS plan
+COPY server/ ./
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS build
+COPY --from=plan /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked -p git-acl-gateway --recipe-path recipe.json
 COPY server/ ./
 RUN cargo build --release --locked -p git-acl-gateway
 
