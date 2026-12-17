@@ -197,6 +197,8 @@ See [family G](hard-problems.md#g-around-the-repository).
 
 ## What stays with you
 
+Your repository and your code. The source repository stays on your Git host as a standard Git repository, with its full history and its permission files. You can export your code to GitHub, GitLab or any other Git server whenever you want; nothing has to be taken out of GitFacet first.
+
 GitFacet Cloud answers for what it serves and what it writes. These points remain yours:
 
 1. **Protecting the default branch on the host.** A branch rule on the host must stop direct writes; anyone who bypasses it bypasses GitFacet.

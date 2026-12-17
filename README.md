@@ -261,7 +261,9 @@ upgrade, for as long as the repository lives.
 blueprint and built on this approach. Adopting it means connecting a repository from your Git host,
 listing people and agents in the repository's directory, adding `.permissions` files to the
 folders to restrict, and having them sign in once, after which they clone, fetch and push with
-plain `git`.
+plain `git`. The repository and its code stay yours: it remains a standard Git repository on your
+Git host, and you can export your code to GitHub, GitLab or any other Git server whenever you
+want.
 
 With a hosted service, solving the catalogue is the operator's work. What stays with you: deciding
 who keeps direct access to the source on the Git host
