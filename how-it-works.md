@@ -11,7 +11,7 @@ described in [hard-problems.md](hard-problems.md).
 
 | Term | Meaning |
 | --- | --- |
-| Source repository | The one authoritative repository, hosted on the company's existing Git host. Every path, every commit. |
+| Source repository | The one authoritative repository, on a Git server behind the gateway. Every path, every commit. |
 | Object | An item stored by Git: a blob (file content), a tree (the listing of one folder), a commit, or an annotated tag (a named, dated pointer to another object, with its own message). Each object is named by the hash of its content. |
 | Tree | The listing of a folder: names, modes and hashes of the files and subfolders it contains. A commit points to one root tree. |
 | Principal | Who a right is given to: a person, a service account (for example an AI agent), or a group. |
@@ -212,7 +212,7 @@ same facet and see the same identifiers. `→ P-10, P-35`
                                          v                               |
                             +--------------------------+                 |
                             | source repository        | <---------------+
-                            | on the existing Git host |
+                            | on a Git server          |
                             +--------------------------+
 ```
 
@@ -224,8 +224,8 @@ same facet and see the same identifiers. `→ P-10, P-35`
   `→ P-11, P-12, P-14, P-36, P-48`
 - **Facets**: derived state. They can be deleted and rebuilt from the source.
   `→ P-34, P-42, P-43`
-- **Source repository**: stays on the existing host, with the host's own tools (pull requests,
-  CI, admin access), which show the whole repository. Changes made directly on the host are
+- **Source repository**: lives on a Git server behind the gateway. Whoever has direct access to
+  that server (its admins, apps and CI) sees the whole repository. Changes made there directly are
   picked up like any other commit. They are not checked by the gateway (P-45).
   `→ P-23, P-45, P-46`
 
@@ -313,8 +313,8 @@ included:
 
 It does not protect:
 
-- against anyone with direct access to the source on the Git host, such as its admins, apps and
-  CI (P-45);
+- against anyone with direct access to the source repository, such as the admins, apps and CI of
+  the Git server that holds it (P-45);
 - against whoever operates the gateway (P-48);
 - against repository admins, who can give themselves access to any folder through the directory
   and the groups (section 2, P-31);
@@ -360,8 +360,9 @@ say what holding it involves.
 10. **Fail closed.** When the rules cannot be read, a facet cannot be computed, or its state cannot
     be verified, the gateway serves nothing rather than serving more. `→ P-08, P-38, P-41`
 
-Together, guarantees 9 and 10 mean that when the Git host cannot be reached, the gateway refuses
-rather than risk a stale view: an outage of the host becomes an outage of the facets (P-36).
+Together, guarantees 9 and 10 mean that when the source repository cannot be reached, the gateway
+refuses rather than risk a stale view: an outage of the source becomes an outage of the facets
+(P-36).
 
 [hard-problems.md](hard-problems.md) describes what it takes to hold each of these while the
 source moves, rules change, and many clients read and write at once.

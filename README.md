@@ -46,7 +46,7 @@ example below):
 
 ```mermaid
 flowchart TB
-    subgraph git_host["Your Git server"]
+    subgraph source_server["Git server"]
         source_repository["Source repository<br/>docs/, hr/, finance/<br/>and their permission rules"]
     end
 
@@ -73,8 +73,8 @@ flowchart TB
     gateway -. "write: push replayed" .-> source_repository
 ```
 
-- **One source repository.** The company keeps a single repository on its existing Git server
-  (the Git host). It remains the single source of truth.
+- **One source repository.** A single repository, on a Git server behind the gateway, holds every
+  folder and every commit. It remains the single source of truth.
 - **Permission rules live in the repository.** Plain text files next to the content say who may
   read, write or administer each folder. Changing access is a commit, reviewable as a diff.
 - **A facet is the projection of the source for one set of rights.** It is a derived repository,
@@ -87,9 +87,9 @@ flowchart TB
   facets.
 - **Clients use plain `git`.** A facet is served as an ordinary Git repository over HTTPS. The
   client needs no plugin and does not know it is talking to a facet.
-- **People and agents reach the repository through the gateway only.** An account on the source
-  repository at the Git host shows all of it. Host access is kept for the few who may see
-  everything, and for the gateway.
+- **People and agents reach the repository through the gateway only.** Direct access to the
+  source repository shows all of it. It is kept for the few who may see everything, and for the
+  gateway.
 - **A push to a facet is replayed onto the source.** The server checks each changed path against
   the pusher's write rights, rebuilds the commits on top of the full source tree (so hidden
   content is preserved), writes them to the source, and updates every facet that can see the
@@ -258,23 +258,23 @@ upgrade, for as long as the repository lives.
 | A hosted service | The same need, without building or operating it | Trusting its operator with read and write access to the repository; accepting the limits it states; checking how it answers the catalogue entries that matter to you |
 
 [GitFacet Cloud](https://gitfacet.com) is a hosted service of this kind, run by the authors of this
-blueprint and built on this approach. Adopting it means connecting a repository from your Git host,
-listing people and agents in the repository's directory, adding `.permissions` files to the
-folders to restrict, and having them sign in once, after which they clone, fetch and push with
-plain `git`. The repository and its code stay yours: it remains a standard Git repository on your
-Git host, and you can export your code to GitHub, GitLab or any other Git server whenever you
-want.
+blueprint and built on this approach. It is a Git server: it hosts the source
+repository, and there is no server to install or operate. Adopting it means creating a workspace,
+which comes with its own private repository, listing people and agents in the repository's
+directory, adding `.permissions` files to the folders to restrict, and having them sign in once,
+after which they clone, fetch and push with plain `git`. Your repo, your code: it is a standard Git
+repository, and you can export your code to GitHub, GitLab or any other Git server whenever you
+want, with a plain `git clone` and `git push`.
 
-With a hosted service, solving the catalogue is the operator's work. What stays with you: deciding
-who keeps direct access to the source on the Git host
-([P-45](hard-problems.md#p-45--audit-authorship-and-the-hosts-own-access-paths)), dealing with what
-was cloned before adoption ([P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)),
-trusting the operator, and verifying it. Trust, because whoever runs the gateway, your own team or
-a hosted provider, holds read and write access to the whole source repository, as the Git host
-already does ([P-48](hard-problems.md#p-48--the-gateways-own-access)). Verification, because the
-catalogue works as an evaluation checklist for any implementation of this design, GitFacet Cloud
-included: its answer to each entry, including what it refuses and what it does not offer yet, is in
-[gitfacet-cloud.md](gitfacet-cloud.md).
+With a hosted service, solving the catalogue is the operator's work. What stays with you: dealing
+with what was cloned before adoption
+([P-49](hard-problems.md#p-49--adopting-on-an-existing-repository)), trusting the operator, and
+verifying it. Trust, because whoever runs the gateway, your own team or a hosted provider, holds
+read and write access to the whole source repository, and GitFacet Cloud hosts it too
+([P-48](hard-problems.md#p-48--the-gateways-own-access)).
+Verification, because the catalogue works as an evaluation checklist for any implementation of this
+design, GitFacet Cloud included: its answer to each entry, including what it refuses and what it
+does not offer yet, is in [gitfacet-cloud.md](gitfacet-cloud.md).
 
 ## License
 
