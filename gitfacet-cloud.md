@@ -4,7 +4,7 @@ This page is GitFacet Cloud's answer to each entry of [hard-problems.md](hard-pr
 For every entry it states what the service holds, what it refuses, and what it does not offer.
 It says what, not how.
 
-GitFacet Cloud is a hosted Git server: there is no server to install or operate. A workspace, below, is one customer organisation on GitFacet Cloud; it comes with its own private repository, which lives on GitFacet. This page describes the repositories GitFacet hosts.
+GitFacet Cloud is a hosted Git server: there is no server to install or operate. A workspace, below, is one customer organisation on GitFacet Cloud; it comes with its own private repository, which lives on GitFacet. This page describes that repository.
 
 ## Status legend
 
